@@ -1,4 +1,4 @@
-import { EventEmitter, requireNativeModule, Subscription } from 'expo-modules-core';
+import { EventSubscription, NativeModule, requireNativeModule } from 'expo-modules-core';
 
 export interface NativeServerState {
   running: boolean;
@@ -71,8 +71,48 @@ export interface NativeAcceptResponse {
   reason?: string;
 }
 
-const LocalDropNative = requireNativeModule('LocalDropNative');
-const emitter = new EventEmitter(LocalDropNative);
+type LocalDropEvents = {
+  onIncomingRequest: (event: NativeTransferRequestPayload) => void;
+  onTransferProgress: (event: NativeTransferProgressPayload) => void;
+  onServerState: (event: NativeServerState) => void;
+  onPeerDiscovered: (event: NativePeerInfo) => void;
+  onPeerLost: (event: NativePeerLostPayload) => void;
+};
+
+declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
+  getLocalDeviceId(): Promise<string>;
+  getLocalIp(): Promise<string>;
+  getFreeStorageBytes(): Promise<number>;
+  startServer(port: number, deviceName: string): Promise<NativeServerState>;
+  stopServer(): Promise<void>;
+  startDiscovery(port: number, deviceName: string): Promise<boolean>;
+  stopDiscovery(): Promise<void>;
+  announceNow(): Promise<void>;
+  updateDeviceName(name: string): Promise<void>;
+  setSaveFolder(folder: string): Promise<void>;
+  respondToIncoming(requestId: string, accepted: boolean, reason: string | null): Promise<string | null>;
+  fetchPeerInfo(ip: string, port: number): Promise<NativePeerInfo>;
+  requestTransfer(
+    ip: string,
+    port: number,
+    sender: Record<string, unknown>,
+    files: Array<Record<string, unknown>>
+  ): Promise<NativeAcceptResponse>;
+  uploadFile(
+    ip: string,
+    port: number,
+    sessionId: string,
+    token: string,
+    fileId: string,
+    uriString: string,
+    fileName: string,
+    totalBytes: number,
+    startOffset: number
+  ): Promise<boolean>;
+  cancelSession(ip: string, port: number, sessionId: string, token: string): Promise<void>;
+}
+
+const LocalDropNative = requireNativeModule<LocalDropNativeModule>('LocalDropNative');
 
 export const LocalDropNativeBridge = {
   getLocalDeviceId: (): Promise<string> => LocalDropNative.getLocalDeviceId(),
@@ -94,7 +134,7 @@ export const LocalDropNativeBridge = {
   requestTransfer: (
     ip: string,
     port: number,
-    sender: Record<String, unknown>,
+    sender: Record<string, unknown>,
     files: Array<Record<string, unknown>>
   ): Promise<NativeAcceptResponse> =>
     LocalDropNative.requestTransfer(ip, port, sender, files),
@@ -125,21 +165,21 @@ export const LocalDropNativeBridge = {
 
   addIncomingRequestListener: (
     listener: (event: NativeTransferRequestPayload) => void
-  ): Subscription => emitter.addListener('onIncomingRequest', listener),
+  ): EventSubscription => LocalDropNative.addListener('onIncomingRequest', listener),
 
   addProgressListener: (
     listener: (event: NativeTransferProgressPayload) => void
-  ): Subscription => emitter.addListener('onTransferProgress', listener),
+  ): EventSubscription => LocalDropNative.addListener('onTransferProgress', listener),
 
   addServerStateListener: (
     listener: (event: NativeServerState) => void
-  ): Subscription => emitter.addListener('onServerState', listener),
+  ): EventSubscription => LocalDropNative.addListener('onServerState', listener),
 
   addPeerDiscoveredListener: (
     listener: (event: NativePeerInfo) => void
-  ): Subscription => emitter.addListener('onPeerDiscovered', listener),
+  ): EventSubscription => LocalDropNative.addListener('onPeerDiscovered', listener),
 
   addPeerLostListener: (
     listener: (event: NativePeerLostPayload) => void
-  ): Subscription => emitter.addListener('onPeerLost', listener),
+  ): EventSubscription => LocalDropNative.addListener('onPeerLost', listener),
 };

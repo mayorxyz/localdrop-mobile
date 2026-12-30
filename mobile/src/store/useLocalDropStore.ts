@@ -447,7 +447,11 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       direction: 'received',
       status: 'receiving',
       peer,
-      files: incoming.payload.files,
+      files: incoming.payload.files.map((f) => ({
+        ...f,
+        folderId: f.folderId ?? undefined,
+        relativePath: f.relativePath ?? undefined,
+      })),
       folder: derivedFolder,
       totalBytes: incoming.payload.totalSize,
       transferredBytes: 0,
