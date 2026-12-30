@@ -1,0 +1,210 @@
+import React, { useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import * as DocumentPicker from 'expo-document-picker';
+import { ArrowUp, Check, File as FileIcon, Trash2 } from 'lucide-react-native';
+import { DeviceIcon } from '../../src/components/DeviceIcon';
+import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
+import { classifyFileCategory, formatBytes, sanitizeFileName } from '../../src/shared/protocol';
+import { useLocalDropStore } from '../../src/store/useLocalDropStore';
+import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
+
+export default function SendScreen() {
+  const router = useRouter();
+  const {
+    peers,
+    selectedFiles,
+    selectedPeerId,
+    addSelectedFiles,
+    removeSelectedFile,
+    setSelectedPeerId,
+    sendSelectedFiles,
+  } = useLocalDropStore();
+  const [error, setError] = useState<string | null>(null);
+
+  const pickFiles = async () => {
+    const result = await DocumentPicker.getDocumentAsync({
+      multiple: true,
+      copyToCacheDirectory: false, // keep zero extra copies on disk; Kotlin streams content:// URI directly
+    });
+    if (result.canceled) return;
+    const mapped = result.assets.map((asset, i) => {
+      const cleanName = sanitizeFileName(asset.name);
+      return {
+        id: `file_${Date.now()}_${i}`,
+        name: cleanName,
+        size: asset.size ?? 0,
+        mimeType: asset.mimeType ?? 'application/octet-stream',
+        category: classifyFileCategory(cleanName, asset.mimeType ?? ''),
+        uri: asset.uri,
+      };
+    });
+    addSelectedFiles(mapped);
+    setError(null);
+  };
+
+  const handleSend = async () => {
+    const res = await sendSelectedFiles();
+    if (!res.ok) {
+      setError(res.error ?? 'Could not send files');
+      return;
+    }
+    setError(null);
+    router.push('/(tabs)');
+  };
+
+  const totalBytes = selectedFiles.reduce((acc, f) => acc + f.size, 0);
+
+  return (
+    <View style={styles.root}>
+      <TopSCurveHeader title="Send" />
+
+      <ScrollView contentContainerStyle={styles.scroll}>
+        <Pressable onPress={() => void pickFiles()} style={styles.pickBtn}>
+          <FileIcon size={18} color={colors.ink} strokeWidth={1.5} />
+          <Text style={styles.pickText}>Pick files from device</Text>
+        </Pressable>
+
+        {selectedFiles.length > 0 && (
+          <View style={styles.queueCard}>
+            <Text style={styles.queueTitle}>
+              {selectedFiles.length} {selectedFiles.length === 1 ? 'file' : 'files'} ·{' '}
+              {formatBytes(totalBytes).full}
+            </Text>
+            {selectedFiles.map((file) => (
+              <View key={file.id} style={styles.fileRow}>
+                <View style={styles.flex1}>
+                  <Text style={styles.fileName} numberOfLines={1}>
+                    {file.name}
+                  </Text>
+                  <Text style={styles.fileSize}>{formatBytes(file.size).full}</Text>
+                </View>
+                <Pressable
+                  onPress={() => removeSelectedFile(file.id)}
+                  style={styles.removeBtn}
+                  accessibilityLabel={`Remove ${file.name}`}
+                >
+                  <Trash2 size={16} color={colors.muted} strokeWidth={1.5} />
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        )}
+
+        <Text style={styles.sectionTitle}>Choose recipient</Text>
+        {peers.length === 0 ? (
+          <Pressable
+            onPress={() => router.push('/(tabs)/devices')}
+            style={styles.noPeersCard}
+          >
+            <Text style={styles.noPeersText}>No devices added yet. Tap to enter desktop IP.</Text>
+          </Pressable>
+        ) : (
+          <View style={styles.peersList}>
+            {peers.map((peer) => {
+              const active = selectedPeerId === peer.id;
+              return (
+                <Pressable
+                  key={peer.id}
+                  onPress={() => setSelectedPeerId(peer.id)}
+                  style={[styles.peerRow, active && styles.peerRowActive]}
+                >
+                  <DeviceIcon type={peer.type} size={20} />
+                  <View style={styles.flex1}>
+                    <Text style={styles.peerName}>{peer.name}</Text>
+                    <Text style={styles.peerIp}>{peer.ip}</Text>
+                  </View>
+                  <View style={[styles.radio, active && styles.radioActive]}>
+                    {active && <Check size={14} color={colors.white} strokeWidth={2} />}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+
+        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+
+        <Pressable onPress={() => void handleSend()} style={styles.sendBtn}>
+          <ArrowUp size={20} color={colors.ink} strokeWidth={1.75} />
+          <Text style={styles.sendText}>
+            {selectedFiles.length > 0
+              ? `Send ${selectedFiles.length} (${formatBytes(totalBytes).full})`
+              : 'Send files'}
+          </Text>
+        </Pressable>
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: colors.bg },
+  scroll: { padding: 16, gap: 14, paddingBottom: 28 },
+  pickBtn: {
+    minHeight: 56,
+    borderRadius: radius.card,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.16)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  pickText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+  queueCard: {
+    borderRadius: radius.card,
+    backgroundColor: colors.surface,
+    padding: 14,
+    gap: 8,
+  },
+  queueTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
+  fileRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderRadius: radius.inner,
+    paddingLeft: 14,
+    paddingRight: 4,
+    paddingVertical: 6,
+  },
+  flex1: { flex: 1 },
+  fileName: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+  fileSize: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, fontVariant: ['tabular-nums'] },
+  removeBtn: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  sectionTitle: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink, marginTop: 4 },
+  noPeersCard: { borderRadius: radius.card, backgroundColor: colors.surface, padding: 18 },
+  noPeersText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center' },
+  peersList: { gap: 8 },
+  peerRow: {
+    minHeight: 64,
+    borderRadius: radius.card,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.12)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    gap: 12,
+  },
+  peerRowActive: { borderColor: colors.ink },
+  peerName: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+  peerIp: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+  radio: { width: 24, height: 24, borderRadius: radius.pill, borderWidth: 1, borderColor: 'rgba(58,58,54,0.3)', alignItems: 'center', justifyContent: 'center' },
+  radioActive: { backgroundColor: colors.ink, borderColor: colors.ink },
+  errorText: { fontFamily: fonts.medium, fontSize: 13, color: colors.error },
+  sendBtn: {
+    marginTop: 4,
+    minHeight: 54,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accent,
+    borderWidth: 1,
+    borderColor: colors.line,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  sendText: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
+});

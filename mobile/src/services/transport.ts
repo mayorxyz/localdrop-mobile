@@ -1,0 +1,229 @@
+import {
+  LocalDropNativeBridge,
+  NativePeerInfo,
+  NativePeerLostPayload,
+  NativeTransferProgressPayload,
+  NativeTransferRequestPayload,
+} from 'localdrop-native';
+import {
+  buildTransferBatches,
+  DeviceInfo,
+  DeviceInfoSchema,
+  FileDescriptor,
+  PeerAnnouncement,
+  PROTOCOL_PORT,
+  PROTOCOL_VERSION,
+  TransferAcceptResponse,
+  TransferAcceptResponseSchema,
+  TransferRequestSchema,
+} from '../shared/protocol';
+
+/**
+ * Connects React Native strictly to the Kotlin Expo Module (LocalDropNative).
+ * No dummy transfers, mock peers, or simulated sockets run on device.
+ */
+export interface TransportListeners {
+  onIncomingRequest: (payload: NativeTransferRequestPayload) => void;
+  onProgress: (payload: NativeTransferProgressPayload) => void;
+  onServerState: (running: boolean, localIp: string, port: number) => void;
+  onPeerDiscovered: (peer: DeviceInfo) => void;
+  onPeerLost: (payload: NativePeerLostPayload) => void;
+}
+
+export function subscribeToNativeEvents(listeners: TransportListeners): () => void {
+  const subIncoming = LocalDropNativeBridge.addIncomingRequestListener((raw) => {
+    const cleanedFiles = raw.files.map((f) => ({
+      ...f,
+      folderId: f.folderId ?? undefined,
+      relativePath: f.relativePath ?? undefined,
+    }));
+    const validated = TransferRequestSchema.safeParse({
+      sender: raw.sender,
+      files: cleanedFiles,
+      folders: raw.folders,
+      totalSize: raw.totalSize,
+      createdAt: new Date().toISOString(),
+    });
+    if (!validated.success) return;
+    listeners.onIncomingRequest({
+      ...raw,
+      sender: validated.data.sender,
+      files: validated.data.files,
+      folders: validated.data.folders,
+      totalSize: validated.data.totalSize,
+    });
+  });
+
+  const subProgress = LocalDropNativeBridge.addProgressListener((event) => {
+    listeners.onProgress(event);
+  });
+
+  const subServer = LocalDropNativeBridge.addServerStateListener((state) => {
+    listeners.onServerState(state.running, state.localIp, state.port);
+  });
+
+  const subPeerFound = LocalDropNativeBridge.addPeerDiscoveredListener((raw: NativePeerInfo) => {
+    const parsed = DeviceInfoSchema.safeParse({
+      id: raw.id,
+      name: raw.name,
+      type: raw.type,
+      ip: raw.ip,
+      port: raw.port,
+      version: raw.version ?? PROTOCOL_VERSION,
+      online: true,
+      trusted: false,
+      lastSeenMs: raw.lastSeenMs ?? Date.now(),
+    });
+    if (parsed.success) {
+      listeners.onPeerDiscovered(parsed.data);
+    }
+  });
+
+  const subPeerLost = LocalDropNativeBridge.addPeerLostListener((payload) => {
+    listeners.onPeerLost(payload);
+  });
+
+  return () => {
+    subIncoming.remove();
+    subProgress.remove();
+    subServer.remove();
+    subPeerFound.remove();
+    subPeerLost.remove();
+  };
+}
+
+export async function getNativeIdentityAndStorage() {
+  const [deviceId, freeStorageBytes] = await Promise.all([
+    LocalDropNativeBridge.getLocalDeviceId(),
+    LocalDropNativeBridge.getFreeStorageBytes(),
+  ]);
+  return { deviceId, freeStorageBytes };
+}
+
+export async function startLocalServer(port = PROTOCOL_PORT, deviceName: string) {
+  return LocalDropNativeBridge.startServer(port, deviceName);
+}
+
+export async function stopLocalServer() {
+  return LocalDropNativeBridge.stopServer();
+}
+
+export async function startPeerDiscovery(port = PROTOCOL_PORT, deviceName: string) {
+  return LocalDropNativeBridge.startDiscovery(port, deviceName);
+}
+
+export async function stopPeerDiscovery() {
+  return LocalDropNativeBridge.stopDiscovery();
+}
+
+export async function announcePeerNow() {
+  return LocalDropNativeBridge.announceNow();
+}
+
+export async function updateServerDeviceName(name: string) {
+  return LocalDropNativeBridge.updateDeviceName(name);
+}
+
+export async function setNativeSaveFolder(folderId: string) {
+  return LocalDropNativeBridge.setSaveFolder(folderId);
+}
+
+export async function fetchPeerInfoByIp(ip: string, port = PROTOCOL_PORT): Promise<DeviceInfo> {
+  const raw = await LocalDropNativeBridge.fetchPeerInfo(ip.trim(), port);
+  return DeviceInfoSchema.parse({
+    id: raw.id,
+    name: raw.name,
+    type: raw.type,
+    ip: raw.ip,
+    port: raw.port,
+    version: raw.version ?? PROTOCOL_VERSION,
+    platform: 'Manual IP',
+    online: true,
+    trusted: false,
+    lastSeenMs: Date.now(),
+  });
+}
+
+export async function respondToIncomingRequest(
+  requestId: string,
+  accepted: boolean,
+  reason?: string
+): Promise<string | null> {
+  return LocalDropNativeBridge.respondToIncoming(requestId, accepted, reason);
+}
+
+export async function sendFilesToPeer(params: {
+  peer: DeviceInfo;
+  sender: PeerAnnouncement;
+  files: FileDescriptor[];
+  resumeOffsets?: Record<string, number>;
+}): Promise<TransferAcceptResponse> {
+  const rawAccept = await LocalDropNativeBridge.requestTransfer(
+    params.peer.ip,
+    params.peer.port,
+    params.sender,
+    params.files.map((f) => ({
+      id: f.id,
+      name: f.name,
+      size: f.size,
+      mimeType: f.mimeType,
+      category: f.category,
+      folderId: f.folderId,
+      relativePath: f.relativePath,
+    }))
+  );
+
+  const accept = TransferAcceptResponseSchema.parse(rawAccept);
+  if (!accept.accepted || !accept.sessionId || !accept.token) {
+    return accept;
+  }
+
+  const { smallFiles, smallConcurrency, largeFiles } = buildTransferBatches(params.files);
+
+  const uploadOne = async (file: FileDescriptor) => {
+    if (!file.uri) return;
+    await LocalDropNativeBridge.uploadFile({
+      ip: params.peer.ip,
+      port: params.peer.port,
+      sessionId: accept.sessionId,
+      token: accept.token,
+      fileId: file.id,
+      uriString: file.uri,
+      fileName: file.name,
+      totalBytes: file.size,
+      startOffset: params.resumeOffsets?.[file.id] ?? 0,
+    });
+  };
+
+  // Send small files 3 to 6 in parallel to hide per-request RTT latency.
+  if (smallFiles.length > 0) {
+    const queue = [...smallFiles];
+    const workers: Promise<void>[] = [];
+    const runSmallWorker = async () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (!next) continue;
+        await uploadOne(next);
+      }
+    };
+    for (let i = 0; i < smallConcurrency; i++) {
+      workers.push(runSmallWorker());
+    }
+    await Promise.all(workers);
+  }
+
+  // Send large files (>= 16 MB) one at a time so they saturate Wi-Fi and storage without contention.
+  for (const largeFile of largeFiles) {
+    await uploadOne(largeFile);
+  }
+
+  return accept;
+}
+
+export async function cancelNativeSession(
+  peer: DeviceInfo,
+  sessionId: string,
+  token = ''
+): Promise<void> {
+  await LocalDropNativeBridge.cancelSession(peer.ip, peer.port, sessionId, token);
+}

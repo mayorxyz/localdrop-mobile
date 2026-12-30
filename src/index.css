@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #E0E0D8;
+  --color-surface: #EAEAE3;
+  --color-white: #FFFFFF;
+  --color-topbar: #5F605C;
+  --color-chip: #8B8C89;
+  --color-ink: #161616;
+  --color-muted: #5E5F5A;
+  --color-accent: #EFFF4F;
+  --color-line: #3A3A36;
+  --color-error: #A8382D;
+
+  --font-sans: "Outfit", ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  --radius-card: 24px;
+  --radius-pill: 999px;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #E0E0D8;
+    color: #161616;
+    font-family: "Outfit", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: none;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid #161616;
+    outline-offset: 2px;
+  }
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Reduced motion support (OS preference + preview toggle) */
+@media (prefers-reduced-motion: reduce) {
+  .motion-safe-animate,
+  .motion-safe-animate * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+[data-reduced-motion="true"],
+[data-reduced-motion="true"] * {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* Safe area padding helpers for mobile viewports */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

@@ -1,0 +1,277 @@
+import { z } from 'zod';
+
+/**
+ * LocalDrop Protocol v1 (source of truth mirror of /src/shared/protocol.ts).
+ * Replace both src/shared/protocol.ts and mobile/src/shared/protocol.ts
+ * with the desktop project's shared/ folder when attached.
+ */
+export const PROTOCOL_VERSION = 1;
+export const MULTICAST_GROUP = '224.0.0.167';
+export const PROTOCOL_PORT = 53318;
+export const ANNOUNCE_INTERVAL_MS = 3000;
+export const PEER_TIMEOUT_MS = 10000;
+export const MAX_CONCURRENT_FILES = 3;
+export const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024;
+export const SMALL_FILE_CONCURRENCY_MIN = 3;
+export const SMALL_FILE_CONCURRENCY_MAX = 6;
+export const MIN_STREAM_BUFFER_BYTES = 256 * 1024;
+export const DEFAULT_STREAM_BUFFER_BYTES = 1024 * 1024;
+export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+export const PROGRESS_THROTTLE_HZ = 4;
+export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
+
+export const DeviceTypeSchema = z.enum(['phone', 'tablet', 'desktop', 'laptop']);
+export type DeviceType = z.infer<typeof DeviceTypeSchema>;
+
+export const PeerAnnouncementSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
+  type: DeviceTypeSchema,
+  port: z.number().int().min(1024).max(65535),
+  version: z.number().int().positive(),
+});
+export type PeerAnnouncement = z.infer<typeof PeerAnnouncementSchema>;
+
+export const DeviceInfoSchema = PeerAnnouncementSchema.extend({
+  ip: z
+    .string()
+    .regex(
+      /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/,
+      'Enter a valid IPv4 address'
+    ),
+  platform: z.string().min(1).max(32).optional(),
+  online: z.boolean().default(true),
+  trusted: z.boolean().default(false),
+  lastSeenMs: z.number().nonnegative(),
+  fingerprint: z.string().min(4).max(64).optional(),
+});
+export type DeviceInfo = z.infer<typeof DeviceInfoSchema>;
+
+export const FileCategorySchema = z.enum(['video', 'images', 'documents', 'other']);
+export type FileCategory = z.infer<typeof FileCategorySchema>;
+
+export const FileDescriptorSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mimeType: z.string().min(1).max(128),
+  category: FileCategorySchema,
+  uri: z.string().optional(),
+  folderId: z.string().min(1).max(64).optional(),
+  relativePath: z.string().max(512).optional(),
+  sha256: z.string().length(64).optional(),
+});
+export type FileDescriptor = z.infer<typeof FileDescriptorSchema>;
+
+export const FolderDescriptorSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(200),
+  fileCount: z.number().int().positive(),
+  totalSize: z.number().int().nonnegative(),
+});
+export type FolderDescriptor = z.infer<typeof FolderDescriptorSchema>;
+
+export const TransferRequestSchema = z.object({
+  sender: PeerAnnouncementSchema,
+  files: z.array(FileDescriptorSchema).min(1).max(500),
+  folders: z.array(FolderDescriptorSchema).max(100).optional(),
+  totalSize: z.number().int().nonnegative(),
+  createdAt: z.string(),
+});
+export type TransferRequest = z.infer<typeof TransferRequestSchema>;
+
+export const TransferAcceptResponseSchema = z.object({
+  sessionId: z.string().max(128),
+  token: z.string().max(256),
+  accepted: z.boolean(),
+  reason: z.string().max(240).optional(),
+});
+export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
+
+export const TransferDirectionSchema = z.enum(['sent', 'received']);
+export type TransferDirection = z.infer<typeof TransferDirectionSchema>;
+
+export const TransferStatusSchema = z.enum([
+  'queued',
+  'sending',
+  'receiving',
+  'paused',
+  'failed',
+  'completed',
+  'cancelled',
+]);
+export type TransferStatus = z.infer<typeof TransferStatusSchema>;
+
+export const SpeedSampleSchema = z.object({
+  label: z.string(),
+  mbps: z.number().nonnegative(),
+});
+export type SpeedSample = z.infer<typeof SpeedSampleSchema>;
+
+export const TransferRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  token: z.string().optional(),
+  direction: TransferDirectionSchema,
+  status: TransferStatusSchema,
+  peer: DeviceInfoSchema,
+  files: z.array(FileDescriptorSchema).min(1),
+  folder: FolderDescriptorSchema.optional(),
+  totalBytes: z.number().int().nonnegative(),
+  transferredBytes: z.number().int().nonnegative(),
+  speedBytesPerSec: z.number().nonnegative(),
+  etaSeconds: z.number().nonnegative().nullable(),
+  dateGroup: z.string(),
+  timestampLabel: z.string(),
+  errorMessage: z.string().optional(),
+  savedPath: z.string().optional(),
+  speedHistory: z.array(SpeedSampleSchema),
+  resumable: z.boolean().default(true),
+  verifiedSha256: z.boolean().default(false),
+});
+export type TransferRecord = z.infer<typeof TransferRecordSchema>;
+
+export const ManualIpInputSchema = z.object({
+  ip: z
+    .string()
+    .trim()
+    .regex(
+      /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/,
+      'Enter a valid local IPv4 address'
+    ),
+  port: z.number().int().min(1024).max(65535).default(PROTOCOL_PORT),
+});
+
+export const DeviceNameSchema = z
+  .string()
+  .trim()
+  .min(2, 'Name must be at least 2 characters')
+  .max(32, 'Name must be 32 characters or fewer')
+  .regex(/^[a-zA-Z0-9\s\-_'.]+$/, 'Use letters, numbers, spaces, or - _ \' .');
+
+export function sanitizeFileName(raw: string): string {
+  const stripped = raw.replace(/\\/g, '/').split('/').pop() ?? 'file';
+  const cleaned = stripped
+    .replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 200) : 'unnamed_file';
+}
+
+export function sanitizeRelativePath(raw: string): string {
+  const parts = raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+    .slice(0, 12)
+    .map((seg) => sanitizeFileName(seg));
+  return parts.join('/');
+}
+
+export function classifyFileCategory(name: string, mimeType = ''): FileCategory {
+  const lowerMime = mimeType.toLowerCase();
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (lowerMime.startsWith('video/') || ['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) {
+    return 'video';
+  }
+  if (lowerMime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'raw', 'dng'].includes(ext)) {
+    return 'images';
+  }
+  if (
+    lowerMime.includes('pdf') ||
+    lowerMime.includes('document') ||
+    lowerMime.includes('text/') ||
+    ['pdf', 'doc', 'docx', 'txt', 'md', 'csv', 'xlsx', 'pptx', 'rtf'].includes(ext)
+  ) {
+    return 'documents';
+  }
+  return 'other';
+}
+
+export function formatBytes(bytes: number): { value: string; unit: string; full: string } {
+  if (bytes <= 0) return { value: '0', unit: 'MB', full: '0 MB' };
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const k = 1024;
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+  const raw = bytes / Math.pow(k, i);
+  const formatted = raw >= 100 ? raw.toFixed(0) : raw >= 10 ? raw.toFixed(1) : raw.toFixed(2);
+  const clean = formatted.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
+  return { value: clean, unit: units[i], full: `${clean} ${units[i]}` };
+}
+
+export function formatSpeed(bytesPerSec: number): { value: string; unit: string; full: string } {
+  if (bytesPerSec <= 0) return { value: '0', unit: 'MB/s', full: '0 MB/s' };
+  const mb = bytesPerSec / (1024 * 1024);
+  if (mb >= 1) {
+    const val = mb.toFixed(1).replace(/\.0$/, '');
+    return { value: val, unit: 'MB/s', full: `${val} MB/s` };
+  }
+  const val = Math.round(bytesPerSec / 1024).toString();
+  return { value: val, unit: 'KB/s', full: `${val} KB/s` };
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return 'Done';
+  if (seconds < 60) return `${Math.ceil(seconds)}s left`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s left` : `${mins}m left`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m left`;
+}
+
+export function hasEnoughFreeSpace(requiredBytes: number, availableBytes: number): boolean {
+  const safetyBuffer = 50 * 1024 * 1024;
+  return availableBytes > requiredBytes + safetyBuffer;
+}
+
+export function chooseStreamBufferBytes(fileSizeBytes: number): number {
+  if (fileSizeBytes >= 256 * 1024 * 1024) return MAX_STREAM_BUFFER_BYTES; // 4 MB
+  if (fileSizeBytes >= 64 * 1024 * 1024) return 2 * 1024 * 1024; // 2 MB
+  if (fileSizeBytes >= 4 * 1024 * 1024) return DEFAULT_STREAM_BUFFER_BYTES; // 1 MB
+  return MIN_STREAM_BUFFER_BYTES; // 256 KB
+}
+
+export interface TransferBatches<T extends { size: number }> {
+  largeFiles: T[];
+  largeConcurrency: 1;
+  smallFiles: T[];
+  smallConcurrency: number;
+}
+
+export function buildTransferBatches<T extends { size: number }>(files: readonly T[]): TransferBatches<T> {
+  const largeFiles: T[] = [];
+  const smallFiles: T[] = [];
+  for (const file of files) {
+    if (file.size >= LARGE_FILE_THRESHOLD_BYTES) {
+      largeFiles.push(file);
+    } else {
+      smallFiles.push(file);
+    }
+  }
+  const smallConcurrency =
+    smallFiles.length === 0
+      ? 0
+      : Math.min(
+          smallFiles.length,
+          Math.max(SMALL_FILE_CONCURRENCY_MIN, Math.min(SMALL_FILE_CONCURRENCY_MAX, smallFiles.length))
+        );
+  return {
+    largeFiles,
+    largeConcurrency: 1,
+    smallFiles,
+    smallConcurrency,
+  };
+}
+
+export function createProgressThrottle(minIntervalMs = PROGRESS_MIN_INTERVAL_MS): (nowMs: number, force?: boolean) => boolean {
+  let lastEmitMs = -Infinity;
+  return (nowMs: number, force = false): boolean => {
+    if (force || nowMs - lastEmitMs >= minIntervalMs) {
+      lastEmitMs = nowMs;
+      return true;
+    }
+    return false;
+  };
+}

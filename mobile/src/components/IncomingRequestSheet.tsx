@@ -1,0 +1,124 @@
+import React from 'react';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Check } from 'lucide-react-native';
+import { formatBytes } from '../shared/protocol';
+import { useLocalDropStore } from '../store/useLocalDropStore';
+import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { DeviceIcon } from './DeviceIcon';
+
+export function IncomingRequestSheet() {
+  const incoming = useLocalDropStore((s) => s.incoming);
+  const acceptIncoming = useLocalDropStore((s) => s.acceptIncoming);
+  const declineIncoming = useLocalDropStore((s) => s.declineIncoming);
+
+  if (!incoming) return null;
+
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={() => void declineIncoming()}>
+      <View style={styles.backdrop}>
+        <View style={styles.sheet}>
+          <View style={styles.handle} />
+
+          <View style={styles.header}>
+            <View style={styles.iconCircle}>
+              <DeviceIcon type={incoming.payload.sender.type} size={22} />
+            </View>
+            <View style={styles.flex1}>
+              <Text style={styles.kicker}>Incoming transfer</Text>
+              <Text style={styles.title} numberOfLines={1}>
+                {incoming.payload.sender.name}
+              </Text>
+              <Text style={styles.ip}>{incoming.senderIp}</Text>
+            </View>
+            <Text style={styles.total}>{formatBytes(incoming.payload.totalSize).full}</Text>
+          </View>
+
+          <ScrollView style={styles.list}>
+            {incoming.payload.files.map((file) => (
+              <View key={file.id} style={styles.fileRow}>
+                <Text style={styles.fileName} numberOfLines={1}>
+                  {file.name}
+                </Text>
+                <Text style={styles.fileSize}>{formatBytes(file.size).full}</Text>
+              </View>
+            ))}
+          </ScrollView>
+
+          <View style={styles.actions}>
+            <Pressable
+              onPress={() => void declineIncoming()}
+              accessibilityRole="button"
+              style={styles.declineBtn}
+            >
+              <Text style={styles.declineText}>Decline</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void acceptIncoming()}
+              accessibilityRole="button"
+              style={styles.acceptBtn}
+            >
+              <Check size={16} color={colors.white} strokeWidth={1.75} />
+              <Text style={styles.acceptText}>Accept</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(22,22,22,0.45)' },
+  sheet: {
+    borderTopLeftRadius: radius.sheet,
+    borderTopRightRadius: radius.sheet,
+    backgroundColor: colors.white,
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 28,
+  },
+  handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: radius.pill, backgroundColor: 'rgba(139,140,137,0.5)', marginBottom: 16 },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  flex1: { flex: 1 },
+  iconCircle: { width: 48, height: 48, borderRadius: radius.pill, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center' },
+  kicker: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+  title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
+  ip: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+  total: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
+  list: { marginTop: 16, maxHeight: 190 },
+  fileRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderRadius: radius.inner,
+    backgroundColor: colors.surface,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 8,
+    gap: 10,
+  },
+  fileName: { flex: 1, fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+  fileSize: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+  actions: { flexDirection: 'row', gap: 10, marginTop: 20 },
+  declineBtn: {
+    flex: 1,
+    minHeight: 52,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.25)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  declineText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+  acceptBtn: {
+    flex: 1,
+    minHeight: 52,
+    borderRadius: radius.pill,
+    backgroundColor: colors.ink,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  acceptText: { fontFamily: fonts.medium, fontSize: 15, color: colors.white },
+});

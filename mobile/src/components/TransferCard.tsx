@@ -1,0 +1,231 @@
+import React from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Check, Folder, RotateCcw, X } from 'lucide-react-native';
+import { formatBytes, formatEta, formatSpeed, TransferRecord } from '../shared/protocol';
+import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { SpeedWaveChart } from './SpeedWaveChart';
+
+interface Props {
+  transfer: TransferRecord;
+  onCancel: (id: string) => void;
+  onRetry: (id: string) => void;
+}
+
+export function TransferCard({ transfer, onCancel, onRetry }: Props) {
+  const isQueued = transfer.status === 'queued';
+  const isActive = transfer.status === 'sending' || transfer.status === 'receiving';
+  const isFailed = transfer.status === 'failed';
+  const isCompleted = transfer.status === 'completed';
+  const isCancelled = transfer.status === 'cancelled';
+
+  const pct =
+    transfer.totalBytes > 0
+      ? Math.min(100, Math.round((transfer.transferredBytes / transfer.totalBytes) * 100))
+      : isCompleted
+      ? 100
+      : 0;
+  const dirLabel =
+    isActive || isQueued
+      ? transfer.direction === 'sent'
+        ? 'Sending'
+        : 'Receiving'
+      : transfer.direction === 'sent'
+      ? 'Sent'
+      : 'Received';
+  const stateLabel =
+    transfer.status === 'queued'
+      ? 'Queued'
+      : transfer.status === 'sending'
+      ? 'Sending'
+      : transfer.status === 'receiving'
+      ? 'Receiving'
+      : transfer.status === 'paused'
+      ? 'Paused'
+      : transfer.status === 'failed'
+      ? 'Failed'
+      : transfer.status === 'cancelled'
+      ? 'Cancelled'
+      : 'Completed';
+
+  const folder = transfer.folder;
+  const rowTitle = folder
+    ? folder.name
+    : transfer.files.length === 1
+    ? transfer.files[0].name
+    : `${transfer.files.length} files`;
+  const countText = folder
+    ? `${folder.fileCount} ${folder.fileCount === 1 ? 'file' : 'files'}`
+    : transfer.files.length > 1
+    ? `${transfer.files.length} files`
+    : null;
+
+  return (
+    <View style={[styles.card, isFailed && styles.cardFailed]}>
+      <View style={styles.headerRow}>
+        {folder ? (
+          <View style={styles.folderIconWrap}>
+            <Folder size={20} color={colors.ink} strokeWidth={1.5} />
+          </View>
+        ) : null}
+        <View style={styles.flex1}>
+          <Text style={styles.title} numberOfLines={1}>
+            {rowTitle}
+          </Text>
+          <Text style={styles.meta} numberOfLines={1}>
+            <Text style={styles.metaStrong}>{dirLabel}</Text>
+            {' · '}
+            {transfer.peer.name}
+            {' · '}
+            <Text style={isFailed ? styles.metaError : undefined}>{stateLabel}</Text>
+          </Text>
+          <Text style={styles.metaSub}>
+            {formatBytes(transfer.totalBytes).full}
+            {countText ? ` · ${countText}` : ''}
+          </Text>
+        </View>
+
+        <Text style={[styles.pct, isFailed && styles.metaError]}>
+          {pct}
+          <Text style={styles.pctUnit}>%</Text>
+        </Text>
+      </View>
+
+      {isFailed && transfer.errorMessage ? (
+        <View style={styles.errorBox}>
+          <Text style={styles.errorText}>{transfer.errorMessage}</Text>
+        </View>
+      ) : null}
+
+      <View style={styles.progressTrack}>
+        <View
+          style={[
+            styles.progressFill,
+            {
+              width: `${pct}%`,
+              backgroundColor: isFailed ? colors.error : isCancelled ? colors.chipGrey : colors.ink,
+            },
+          ]}
+        />
+      </View>
+
+      <View style={styles.statsRow}>
+        <Text style={styles.statsText}>
+          {formatBytes(transfer.transferredBytes).full} / {formatBytes(transfer.totalBytes).full}
+        </Text>
+        <Text style={styles.statsText}>
+          {isActive
+            ? `${formatSpeed(transfer.speedBytesPerSec).full} · ${formatEta(transfer.etaSeconds)}`
+            : isCompleted
+            ? 'Done'
+            : stateLabel}
+        </Text>
+      </View>
+
+      {isCompleted && transfer.savedPath ? (
+        <View style={styles.savedRow}>
+          <Check size={14} color={colors.muted} strokeWidth={1.75} />
+          <Text style={styles.savedText} numberOfLines={1}>
+            {transfer.savedPath.split('/').pop()}
+          </Text>
+        </View>
+      ) : null}
+
+      {(isActive || isFailed) && (
+        <View style={styles.chartWrap}>
+          <SpeedWaveChart samples={transfer.speedHistory} active={isActive} failed={isFailed} />
+        </View>
+      )}
+
+      {(isActive || isQueued || isFailed || isCancelled) && (
+        <View style={styles.actionsRow}>
+          {(isFailed || isCancelled) && transfer.direction === 'sent' && (
+            <Pressable
+              onPress={() => onRetry(transfer.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`Retry ${rowTitle}`}
+              style={styles.retryBtn}
+            >
+              <RotateCcw size={16} color={colors.white} strokeWidth={1.5} />
+              <Text style={styles.retryLabel}>Retry</Text>
+            </Pressable>
+          )}
+          {(isActive || isQueued) && (
+            <Pressable
+              onPress={() => onCancel(transfer.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`Cancel ${rowTitle}`}
+              style={styles.cancelBtn}
+            >
+              <X size={16} color={colors.ink} strokeWidth={1.5} />
+              <Text style={styles.cancelLabel}>Cancel</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    flex: 1,
+    borderRadius: radius.card,
+    backgroundColor: colors.white,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.14)',
+  },
+  cardFailed: {
+    borderColor: 'rgba(168,56,45,0.45)',
+  },
+  flex1: { flex: 1 },
+  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 },
+  folderIconWrap: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  title: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
+  meta: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2 },
+  metaSub: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2, fontVariant: ['tabular-nums'] },
+  metaStrong: { fontFamily: fonts.medium, color: colors.ink },
+  metaError: { color: colors.error, fontFamily: fonts.medium },
+  pct: { fontFamily: fonts.light, fontSize: 20, color: colors.ink, fontVariant: ['tabular-nums'] },
+  pctUnit: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+  errorBox: { marginTop: 10, borderRadius: radius.inner, backgroundColor: 'rgba(168,56,45,0.08)', padding: 10 },
+  errorText: { fontFamily: fonts.regular, fontSize: 12, color: colors.error },
+  progressTrack: { marginTop: 12, height: 6, borderRadius: radius.pill, backgroundColor: colors.bg, overflow: 'hidden' },
+  progressFill: { height: '100%', borderRadius: radius.pill },
+  statsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
+  statsText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+  savedRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 },
+  savedText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+  chartWrap: { marginTop: 12 },
+  actionsRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  retryBtn: {
+    flex: 1,
+    minHeight: TOUCH_TARGET_MIN,
+    borderRadius: radius.pill,
+    backgroundColor: colors.ink,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  retryLabel: { fontFamily: fonts.medium, fontSize: 14, color: colors.white },
+  cancelBtn: {
+    flex: 1,
+    minHeight: TOUCH_TARGET_MIN,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.25)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  cancelLabel: { fontFamily: fonts.regular, fontSize: 14, color: colors.ink },
+});

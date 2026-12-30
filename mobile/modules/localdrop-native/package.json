@@ -1,0 +1,7 @@
+{
+  "name": "localdrop-native",
+  "version": "1.0.0",
+  "description": "Kotlin Expo Module for LocalDrop HTTP streaming server and client with Range support",
+  "main": "index.ts",
+  "types": "index.ts"
+}
