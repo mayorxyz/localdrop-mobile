@@ -6,12 +6,19 @@
     "version": "0.2.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
+    "icon": "./assets/icon.png",
+    "notification": {
+      "icon": "./assets/notification-icon.png",
+      "color": "#5F605C"
+    },
     "newArchEnabled": false,
     "android": {
       "package": "app.localdrop.mobile",
       "versionCode": 2,
       "adaptiveIcon": {
-        "backgroundColor": "#E0E0D8"
+        "backgroundColor": "#5F605C",
+        "foregroundImage": "./assets/adaptive-icon-foreground.png",
+        "monochromeImage": "./assets/adaptive-icon-monochrome.png"
       },
       "permissions": [
         "android.permission.INTERNET",

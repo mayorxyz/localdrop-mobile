@@ -1,0 +1,158 @@
+name: Build LocalDrop Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android Release APK (Debug-Signed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install root dependencies (no package-lock.json committed)
+        run: npm install --no-audit --no-fund
+
+      - name: Root type check
+        run: npm run lint
+
+      - name: Root unit tests
+        run: npx tsx --test tests/localdrop.test.ts
+
+      - name: Install mobile dependencies (no package-lock.json committed)
+        working-directory: mobile
+        run: npm install --no-audit --no-fund
+
+      - name: Mobile TypeScript check
+        working-directory: mobile
+        run: npm run typecheck
+
+      - name: Verify localdrop-native Expo module autolinking
+        working-directory: mobile
+        run: |
+          AUTOLINK_JSON="$(npx expo-modules-autolinking resolve --platform android)"
+          echo "$AUTOLINK_JSON"
+          echo "$AUTOLINK_JSON" | grep -q "localdrop-native" || {
+            echo "::error::localdrop-native was not discovered by expo-modules-autolinking."
+            exit 1
+          }
+          echo "$AUTOLINK_JSON" | grep -q "LocalDropNativeModule" || {
+            echo "::error::LocalDropNativeModule was not listed in autolinking output."
+            exit 1
+          }
+
+      - name: Prebuild Android project (clean)
+        working-directory: mobile
+        run: npx expo prebuild --platform android --clean
+
+      - name: Confirm release buildType uses debug keystore (testing only)
+        working-directory: mobile/android
+        run: |
+          if ! awk '/buildTypes[[:space:]]*\{/,0' app/build.gradle | awk '/release[[:space:]]*\{/,/\}/' | grep -q "signingConfigs.debug"; then
+            echo "::error::app/build.gradle release buildType is not configured with signingConfigs.debug."
+            exit 1
+          fi
+          echo "Confirmed: release APK is signed with debug keystore (for testing only)."
+
+      - name: Compile localdrop-native Kotlin module and build release APK
+        working-directory: mobile/android
+        env:
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: armeabi-v7a,arm64-v8a
+        run: |
+          chmod +x gradlew
+          ./gradlew :localdrop-native:compileReleaseKotlin assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK, embedded JS bundle, compiled Kotlin module, and debug signature
+        working-directory: mobile/android
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected release APK missing or empty at $APK_PATH"
+            exit 1
+          fi
+
+          echo "APK size:"
+          ls -lh "$APK_PATH"
+
+          # Ensure JS bundle is embedded inside the APK so it runs standalone without Metro.
+          if ! unzip -l "$APK_PATH" | grep -q "assets/index.android.bundle"; then
+            echo "::error::APK does not contain assets/index.android.bundle (standalone JS bundle missing)."
+            exit 1
+          fi
+          echo "Confirmed: assets/index.android.bundle is embedded inside APK."
+
+          # Ensure the local Kotlin module compiled its class files and is packaged in DEX.
+          KOTLIN_CLASS_DIR="../modules/localdrop-native/android/build/tmp/kotlin-classes/release/expo/modules/localdropnative"
+          if [ ! -f "$KOTLIN_CLASS_DIR/LocalDropNativeModule.class" ]; then
+            echo "::error::LocalDropNativeModule.class not found in $KOTLIN_CLASS_DIR"
+            exit 1
+          fi
+          echo "Confirmed: localdrop-native Kotlin classes compiled:"
+          ls -1 "$KOTLIN_CLASS_DIR"
+
+          TMP_DEX="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DEX"' EXIT
+          unzip -q "$APK_PATH" "classes*.dex" -d "$TMP_DEX"
+          if ! grep -a -r -q "LocalDropNativeModule" "$TMP_DEX"; then
+            echo "::error::LocalDropNativeModule not found in packaged APK DEX bytecode."
+            exit 1
+          fi
+          echo "Confirmed: LocalDropNativeModule is packaged inside APK classes*.dex."
+
+          # Verify APK signature with apksigner and confirm debug certificate.
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          fi
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          CERTS="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$CERTS"
+          if ! echo "$CERTS" | grep -qi "Android Debug"; then
+            echo "::warning::Release APK certificate DN did not match 'Android Debug'; inspect printed certs above."
+          fi
+
+      - name: Upload LocalDrop-Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalDrop-Android
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
