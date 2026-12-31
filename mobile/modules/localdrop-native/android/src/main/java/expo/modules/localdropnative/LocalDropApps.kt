@@ -50,7 +50,7 @@ class LocalDropApps(private val context: Context) {
         val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(
                 launcherIntent,
-                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                PackageManager.ResolveInfoFlags.of(0L)
             )
         } else {
             @Suppress("DEPRECATION")
@@ -240,7 +240,7 @@ class LocalDropApps(private val context: Context) {
                 context.startActivity(intent)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             runCatching {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
@@ -276,7 +276,7 @@ class LocalDropApps(private val context: Context) {
         val isApks = cleanName.lowercase(Locale.ROOT).endsWith(".apks") || looksLikeSplitApksZip(stagedFile)
         return try {
             if (isApks) {
-                commitSplitApksSession(stagedFile, currentActivity)
+                commitSplitApksSession(stagedFile)
                 mapOf(
                     "started" to true,
                     "permissionRequired" to false,
@@ -317,15 +317,15 @@ class LocalDropApps(private val context: Context) {
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(contentUri, APK_MIME)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
             if (currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed) {
                 currentActivity.startActivity(viewIntent)
             } else {
-                viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(viewIntent)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             // Fallback to PackageInstaller session if ACTION_VIEW cannot be dispatched.
             installApkViaPackageInstaller(apkFile)
         }
@@ -344,7 +344,7 @@ class LocalDropApps(private val context: Context) {
                 }
                 session.fsync(out)
             }
-            commitSessionWithReceiver(installer, session, sessionId)
+            commitSessionWithReceiver(session, sessionId)
         } catch (e: Exception) {
             session.abandon()
             throw e
@@ -353,7 +353,7 @@ class LocalDropApps(private val context: Context) {
         }
     }
 
-    private fun commitSplitApksSession(apksFile: File, @Suppress("UNUSED_PARAMETER") currentActivity: Activity?) {
+    private fun commitSplitApksSession(apksFile: File) {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         val sessionId = installer.createSession(params)
@@ -393,7 +393,7 @@ class LocalDropApps(private val context: Context) {
                 throw IOException("No APK slices found inside split archive")
             }
 
-            commitSessionWithReceiver(installer, session, sessionId)
+            commitSessionWithReceiver(session, sessionId)
         } catch (e: Exception) {
             session.abandon()
             throw e
@@ -406,7 +406,6 @@ class LocalDropApps(private val context: Context) {
     }
 
     private fun commitSessionWithReceiver(
-        installer: PackageInstaller,
         session: PackageInstaller.Session,
         sessionId: Int
     ) {
@@ -470,7 +469,7 @@ class LocalDropApps(private val context: Context) {
                 }
                 hasNestedApk
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             false
         }
     }

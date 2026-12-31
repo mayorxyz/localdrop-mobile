@@ -13,17 +13,20 @@ import android.os.Build
  * never performs silent/automatic installation.
  */
 class LocalDropInstallReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-        val packageName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
-        val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+    override fun onReceive(context: Context?, intent: Intent?) {
+        val ctx = context ?: return
+        val it = intent ?: return
+
+        val status = it.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val packageName = it.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+        val message = it.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
 
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+            val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                it.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
             } else {
                 @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                it.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
             }
             if (confirmIntent != null) {
                 val activeActivity = currentActivityProvider?.invoke()
@@ -32,12 +35,12 @@ class LocalDropInstallReceiver : BroadcastReceiver() {
                         activeActivity.startActivity(confirmIntent)
                     } else {
                         confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(confirmIntent)
+                        ctx.startActivity(confirmIntent)
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     runCatching {
                         confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(confirmIntent)
+                        ctx.startActivity(confirmIntent)
                     }
                 }
             }
