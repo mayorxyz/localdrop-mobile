@@ -3,5 +3,8 @@
   "version": "1.0.0",
   "description": "Kotlin Expo Module for LocalDrop HTTP streaming server and client with Range support",
   "main": "index.ts",
-  "types": "index.ts"
+  "types": "index.ts",
+  "peerDependencies": {
+    "expo-modules-core": "2.2.3"
+  }
 }
