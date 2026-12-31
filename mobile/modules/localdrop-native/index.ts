@@ -82,6 +82,56 @@ export interface NativeAcceptResponse {
   reason?: string;
 }
 
+export interface NativeIncomingStreamRequest {
+  requestId: string;
+  senderIp: string;
+  senderPort: number;
+  id: string;
+  name: string;
+  streamId: string;
+  fileName: string;
+  size: number;
+  mime: string;
+  url: string;
+  expiresAtMs: number;
+}
+
+export interface NativeStreamState {
+  streamId: string;
+  status: 'waiting' | 'active' | 'stopped';
+  fileName?: string;
+  size?: number;
+  mime?: string;
+  url?: string;
+  peerIp?: string;
+  peerPort?: number;
+  peerName?: string;
+  reason?: string | null;
+}
+
+export interface NativeStreamStoppedPayload {
+  streamId: string;
+  reason: string;
+}
+
+export interface NativeStartStreamResult {
+  ok: boolean;
+  accepted: boolean;
+  streamId: string;
+  fileName?: string;
+  size?: number;
+  mime?: string;
+  url?: string;
+  status?: number;
+  reason?: string | null;
+}
+
+export interface NativeOpenPlayerResult {
+  opened: boolean;
+  noPlayer: boolean;
+  message?: string | null;
+}
+
 type LocalDropEvents = {
   onIncomingRequest: (event: NativeTransferRequestPayload) => void;
   onTransferProgress: (event: NativeTransferProgressPayload) => void;
@@ -89,6 +139,9 @@ type LocalDropEvents = {
   onPeerDiscovered: (event: NativePeerInfo) => void;
   onPeerLost: (event: NativePeerLostPayload) => void;
   onSaveLocationChanged: (event: NativeSaveLocation) => void;
+  onIncomingStreamRequest: (event: NativeIncomingStreamRequest) => void;
+  onStreamState: (event: NativeStreamState) => void;
+  onStreamStopped: (event: NativeStreamStoppedPayload) => void;
 };
 
 declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
@@ -128,6 +181,18 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     startOffset: number;
   }): Promise<boolean>;
   cancelSession(ip: string, port: number, sessionId: string, token: string): Promise<void>;
+  startStream(params: {
+    ip: string;
+    port: number;
+    peerName: string;
+    uriString: string;
+    fileName: string;
+    size: number;
+    mime: string;
+  }): Promise<NativeStartStreamResult>;
+  stopStream(streamId: string, peerIp: string, peerPort: number): Promise<void>;
+  respondToIncomingStream(requestId: string, accepted: boolean, reason: string | null): Promise<boolean>;
+  openExternalPlayer(url: string, mime: string, fileName: string | null): Promise<NativeOpenPlayerResult>;
 }
 
 const LocalDropNative = requireNativeModule<LocalDropNativeModule>('LocalDropNative');
@@ -179,6 +244,28 @@ export const LocalDropNativeBridge = {
     LocalDropNative.uploadFile({ ...params, startOffset: params.startOffset ?? 0 }),
   cancelSession: (ip: string, port: number, sessionId: string, token: string): Promise<void> =>
     LocalDropNative.cancelSession(ip, port, sessionId, token),
+  startStream: (params: {
+    ip: string;
+    port: number;
+    peerName: string;
+    uriString: string;
+    fileName: string;
+    size: number;
+    mime: string;
+  }): Promise<NativeStartStreamResult> => LocalDropNative.startStream(params),
+  stopStream: (streamId: string, peerIp: string, peerPort: number): Promise<void> =>
+    LocalDropNative.stopStream(streamId, peerIp, peerPort),
+  respondToIncomingStream: (
+    requestId: string,
+    accepted: boolean,
+    reason?: string
+  ): Promise<boolean> => LocalDropNative.respondToIncomingStream(requestId, accepted, reason ?? null),
+  openExternalPlayer: (
+    url: string,
+    mime: string,
+    fileName?: string
+  ): Promise<NativeOpenPlayerResult> =>
+    LocalDropNative.openExternalPlayer(url, mime, fileName ?? null),
 
   addIncomingRequestListener: (
     listener: (event: NativeTransferRequestPayload) => void
@@ -203,4 +290,16 @@ export const LocalDropNativeBridge = {
   addSaveLocationChangedListener: (
     listener: (event: NativeSaveLocation) => void
   ): EventSubscription => LocalDropNative.addListener('onSaveLocationChanged', listener),
+
+  addIncomingStreamRequestListener: (
+    listener: (event: NativeIncomingStreamRequest) => void
+  ): EventSubscription => LocalDropNative.addListener('onIncomingStreamRequest', listener),
+
+  addStreamStateListener: (
+    listener: (event: NativeStreamState) => void
+  ): EventSubscription => LocalDropNative.addListener('onStreamState', listener),
+
+  addStreamStoppedListener: (
+    listener: (event: NativeStreamStoppedPayload) => void
+  ): EventSubscription => LocalDropNative.addListener('onStreamStopped', listener),
 };

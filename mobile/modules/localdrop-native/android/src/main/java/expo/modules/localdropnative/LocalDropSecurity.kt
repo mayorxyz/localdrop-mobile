@@ -193,6 +193,112 @@ object LocalDropSecurity {
         return ByteRange(start, end, total)
     }
 
+    sealed class RangeRequest {
+        data class Full(val start: Long, val end: Long) : RangeRequest()
+        data class Partial(val start: Long, val end: Long) : RangeRequest()
+        object Invalid : RangeRequest()
+    }
+
+    /**
+     * Parses a single HTTP Range header ("bytes=start-end", "bytes=start-", "bytes=-suffix").
+     * Rejects multi-range headers, non-bytes units, negative values, and out-of-bounds starts.
+     */
+    fun parseRangeHeader(rangeHeader: String?, totalSize: Long): RangeRequest {
+        if (rangeHeader.isNullOrBlank()) {
+            return RangeRequest.Full(0L, maxOf(-1L, totalSize - 1L))
+        }
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) {
+            return RangeRequest.Invalid
+        }
+        val spec = trimmed.substring(6).trim()
+        if (spec.isEmpty() || spec.contains(',') || !spec.contains('-') || totalSize <= 0L) {
+            return RangeRequest.Invalid
+        }
+        val dashIdx = spec.indexOf('-')
+        val startStr = spec.substring(0, dashIdx).trim()
+        val endStr = spec.substring(dashIdx + 1).trim()
+
+        if (startStr.isEmpty()) {
+            val suffix = endStr.toLongOrNull() ?: return RangeRequest.Invalid
+            if (suffix <= 0L) return RangeRequest.Invalid
+            val start = maxOf(0L, totalSize - suffix)
+            return RangeRequest.Partial(start, totalSize - 1L)
+        }
+
+        val start = startStr.toLongOrNull() ?: return RangeRequest.Invalid
+        if (start < 0L || start >= totalSize) return RangeRequest.Invalid
+
+        if (endStr.isEmpty()) {
+            return RangeRequest.Partial(start, totalSize - 1L)
+        }
+
+        val rawEnd = endStr.toLongOrNull() ?: return RangeRequest.Invalid
+        if (rawEnd < start) return RangeRequest.Invalid
+        return RangeRequest.Partial(start, minOf(rawEnd, totalSize - 1L))
+    }
+
+    fun isValidStreamUrl(rawUrl: String): Boolean {
+        if (rawUrl.isBlank() || rawUrl.length > 2048) return false
+        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F }) return false
+        return try {
+            val parsed = java.net.URI(rawUrl)
+            val scheme = parsed.scheme?.lowercase() ?: return false
+            if (scheme != "http") return false
+            val host = parsed.host ?: return false
+            if (!isValidLanIpv4(host)) return false
+            val port = if (parsed.port == -1) 80 else parsed.port
+            if (port !in 1024..65535) return false
+            val path = parsed.rawPath ?: return false
+            path.startsWith("/stream/")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun inferMediaMime(fileName: String, providedMime: String?): String {
+        val clean = providedMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (clean.startsWith("video/") || clean.startsWith("audio/")) {
+            return clean
+        }
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "ts" -> "video/mp2t"
+            "wmv" -> "video/x-ms-wmv"
+            "flv" -> "video/x-flv"
+            "3gp" -> "video/3gpp"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "wma" -> "audio/x-ms-wma"
+            else -> "application/octet-stream"
+        }
+    }
+
+    fun isMediaMime(mime: String): Boolean {
+        val lower = mime.lowercase()
+        return lower.startsWith("video/") || lower.startsWith("audio/")
+    }
+
+    fun encodePathSegment(segment: String): String {
+        return java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+    }
+
+    fun decodePathSegment(segment: String): String {
+        return runCatching {
+            java.net.URLDecoder.decode(segment.replace("+", "%2B"), "UTF-8")
+        }.getOrDefault(segment)
+    }
+
     fun extractToken(headers: Map<String, String>): String {
         val auth = headers["authorization"]?.trim().orEmpty()
         if (auth.startsWith("Bearer ", ignoreCase = true)) {

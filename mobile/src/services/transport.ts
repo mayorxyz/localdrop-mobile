@@ -1,8 +1,13 @@
 import {
   LocalDropNativeBridge,
+  NativeIncomingStreamRequest,
+  NativeOpenPlayerResult,
   NativePeerInfo,
   NativePeerLostPayload,
   NativeSaveLocation,
+  NativeStartStreamResult,
+  NativeStreamState,
+  NativeStreamStoppedPayload,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
 } from 'localdrop-native';
@@ -14,6 +19,7 @@ import {
   PeerAnnouncement,
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
+  StreamRequestSchema,
   TransferAcceptResponse,
   TransferAcceptResponseSchema,
   TransferRequestSchema,
@@ -30,6 +36,9 @@ export interface TransportListeners {
   onPeerDiscovered: (peer: DeviceInfo) => void;
   onPeerLost: (payload: NativePeerLostPayload) => void;
   onSaveLocationChanged?: (location: NativeSaveLocation) => void;
+  onIncomingStreamRequest?: (payload: NativeIncomingStreamRequest) => void;
+  onStreamState?: (state: NativeStreamState) => void;
+  onStreamStopped?: (payload: NativeStreamStoppedPayload) => void;
 }
 
 export function subscribeToNativeEvents(listeners: TransportListeners): () => void {
@@ -94,6 +103,31 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
     listeners.onSaveLocationChanged?.(location);
   });
 
+  const subIncomingStream = LocalDropNativeBridge.addIncomingStreamRequestListener((raw) => {
+    const parsed = StreamRequestSchema.safeParse({
+      id: raw.id,
+      name: raw.name,
+      streamId: raw.streamId,
+      fileName: raw.fileName,
+      size: raw.size,
+      mime: raw.mime,
+      url: raw.url,
+    });
+    if (!parsed.success) return;
+    listeners.onIncomingStreamRequest?.({
+      ...raw,
+      ...parsed.data,
+    });
+  });
+
+  const subStreamState = LocalDropNativeBridge.addStreamStateListener((state) => {
+    listeners.onStreamState?.(state);
+  });
+
+  const subStreamStopped = LocalDropNativeBridge.addStreamStoppedListener((payload) => {
+    listeners.onStreamStopped?.(payload);
+  });
+
   return () => {
     subIncoming.remove();
     subProgress.remove();
@@ -101,6 +135,9 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
     subPeerFound.remove();
     subPeerLost.remove();
     subSaveLocation.remove();
+    subIncomingStream.remove();
+    subStreamState.remove();
+    subStreamStopped.remove();
   };
 }
 
@@ -292,4 +329,46 @@ export async function cancelNativeSession(
   token = ''
 ): Promise<void> {
   await LocalDropNativeBridge.cancelSession(peer.ip, peer.port, sessionId, token);
+}
+
+export async function startNativeStream(params: {
+  peer: DeviceInfo;
+  uriString: string;
+  fileName: string;
+  size: number;
+  mime: string;
+}): Promise<NativeStartStreamResult> {
+  return LocalDropNativeBridge.startStream({
+    ip: params.peer.ip,
+    port: params.peer.port,
+    peerName: params.peer.name,
+    uriString: params.uriString,
+    fileName: params.fileName,
+    size: params.size,
+    mime: params.mime,
+  });
+}
+
+export async function stopNativeStream(
+  streamId: string,
+  peerIp: string,
+  peerPort: number
+): Promise<void> {
+  await LocalDropNativeBridge.stopStream(streamId, peerIp, peerPort);
+}
+
+export async function respondToIncomingStreamRequest(
+  requestId: string,
+  accepted: boolean,
+  reason?: string
+): Promise<boolean> {
+  return LocalDropNativeBridge.respondToIncomingStream(requestId, accepted, reason);
+}
+
+export async function openStreamInExternalPlayer(
+  url: string,
+  mime: string,
+  fileName: string
+): Promise<NativeOpenPlayerResult> {
+  return LocalDropNativeBridge.openExternalPlayer(url, mime, fileName);
 }

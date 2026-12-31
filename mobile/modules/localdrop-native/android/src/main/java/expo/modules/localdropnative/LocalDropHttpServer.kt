@@ -1,5 +1,8 @@
 package expo.modules.localdropnative
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -8,6 +11,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.InetAddress
@@ -47,6 +51,26 @@ data class PendingApproval(
     val deferred: CompletableDeferred<Pair<Boolean, String?>>
 )
 
+data class ActiveStreamSession(
+    val streamId: String,
+    val key: String,
+    val uriString: String,
+    val fileName: String,
+    val size: Long,
+    val mime: String,
+    val peerIp: String,
+    val peerPort: Int,
+    val peerName: String,
+    val stopped: AtomicBoolean = AtomicBoolean(false),
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class PendingStreamApproval(
+    val requestId: String,
+    val streamId: String,
+    val deferred: CompletableDeferred<Pair<Boolean, String?>>
+)
+
 /**
  * HTTP server on port 45455 implementing the exact localdrop v1 endpoints:
  * - GET  /info                       -> discovery JSON
@@ -54,8 +78,12 @@ data class PendingApproval(
  * - POST /request                    -> Accept returns 200 {token}; decline returns 403
  * - POST /upload?token=&fileId=      -> raw streamed upload (Content-Length or chunked)
  * - POST /cancel?token=              -> cancels active session and removes temp files
+ * - GET/HEAD /stream/<id>/<name>?key -> Range-enabled (206) single-file media streaming
+ * - POST /stream-request             -> Accept returns 200; decline/30s expiry returns 403
+ * - POST /stream-stop                -> disables active stream or cancels pending prompt
  */
 class LocalDropHttpServer(
+    private val context: Context,
     private val port: Int,
     private val deviceId: String,
     @Volatile private var deviceName: String,
@@ -64,14 +92,18 @@ class LocalDropHttpServer(
     private val onSaveLocationFallback: (LocalDropSaveLocation) -> Unit,
     private val onHelloPeer: (id: String, name: String, wireType: String, ip: String, port: Int) -> Unit,
     private val onIncomingRequest: (Map<String, Any?>) -> Unit,
-    private val onProgress: (Map<String, Any?>) -> Unit
+    private val onProgress: (Map<String, Any?>) -> Unit,
+    private val onIncomingStreamRequest: (Map<String, Any?>) -> Unit,
+    private val onStreamStopped: (streamId: String, reason: String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    // Allow 6+ concurrent small-file streams plus control requests and accept loop.
-    private val executor = Executors.newFixedThreadPool(16)
+    // Allow concurrent file streams, media Range seeks, control requests, and accept loop.
+    private val executor = Executors.newFixedThreadPool(32)
     private val sessions = ConcurrentHashMap<String, IncomingSession>()
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
+    private val outgoingStreams = ConcurrentHashMap<String, ActiveStreamSession>()
+    private val pendingStreamApprovals = ConcurrentHashMap<String, PendingStreamApproval>()
 
     fun updateDeviceName(name: String) {
         val cleaned = name.trim().take(32)
@@ -81,6 +113,86 @@ class LocalDropHttpServer(
     }
 
     fun isRunning(): Boolean = running.get()
+
+    fun hasActiveOutgoingStreams(): Boolean = outgoingStreams.values.any { !it.stopped.get() }
+
+    fun getActiveOutgoingStreams(): List<ActiveStreamSession> =
+        outgoingStreams.values.filter { !it.stopped.get() }
+
+    fun resolveActualFileSize(uriString: String, fallbackSize: Long): Long {
+        return try {
+            val uri = Uri.parse(uriString)
+            if (uri.scheme == "file") {
+                val f = File(uri.path.orEmpty())
+                if (f.exists() && f.isFile) return f.length()
+            }
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) {
+                    val queried = c.getLong(idx)
+                    if (queried >= 0L) return queried
+                }
+            }
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                if (afd.length >= 0L) return afd.length
+            }
+            fallbackSize
+        } catch (_: Exception) {
+            fallbackSize
+        }
+    }
+
+    fun registerOutgoingStream(
+        streamId: String,
+        key: String,
+        uriString: String,
+        fileName: String,
+        size: Long,
+        mime: String,
+        peerIp: String,
+        peerPort: Int,
+        peerName: String
+    ): ActiveStreamSession {
+        val safeName = LocalDropSecurity.sanitizeFileName(fileName)
+        val safeMime = LocalDropSecurity.inferMediaMime(safeName, mime)
+        require(LocalDropSecurity.isValidId(streamId)) { "Invalid stream ID" }
+        require(key.length >= 32) { "Invalid stream key" }
+        require(LocalDropSecurity.isMediaMime(safeMime)) { "Only video or audio files can be streamed" }
+
+        val resolvedSize = resolveActualFileSize(uriString, size)
+        val session = ActiveStreamSession(
+            streamId = streamId,
+            key = key,
+            uriString = uriString,
+            fileName = safeName,
+            size = maxOf(0L, resolvedSize),
+            mime = safeMime,
+            peerIp = peerIp,
+            peerPort = peerPort,
+            peerName = peerName
+        )
+        outgoingStreams[streamId] = session
+        return session
+    }
+
+    fun stopOutgoingStream(streamId: String): ActiveStreamSession? {
+        val removed = outgoingStreams.remove(streamId) ?: return null
+        removed.stopped.set(true)
+        return removed
+    }
+
+    fun stopAllOutgoingStreams(): List<ActiveStreamSession> {
+        val all = outgoingStreams.values.toList()
+        outgoingStreams.clear()
+        all.forEach { it.stopped.set(true) }
+        return all
+    }
+
+    fun resolveStreamApproval(requestId: String, accepted: Boolean, reason: String?): Boolean {
+        val pending = pendingStreamApprovals.remove(requestId) ?: return false
+        pending.deferred.complete(accepted to reason)
+        return true
+    }
 
     fun start(): Boolean {
         if (running.getAndSet(true)) return true
@@ -101,6 +213,10 @@ class LocalDropHttpServer(
         running.set(false)
         pendingApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
         pendingApprovals.clear()
+        pendingStreamApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
+        pendingStreamApprovals.clear()
+        outgoingStreams.values.forEach { it.stopped.set(true) }
+        outgoingStreams.clear()
         sessions.values.forEach {
             it.cancelled.set(true)
             cleanupSessionParts(it)
@@ -205,6 +321,22 @@ class LocalDropHttpServer(
                         method == "POST" && rawPath == "/cancel" -> {
                             val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
                             handleCancel(token, output, keepAlive)
+                        }
+                        (method == "GET" || method == "HEAD") && rawPath.startsWith("/stream/") -> {
+                            handleStreamMedia(
+                                isHead = method == "HEAD",
+                                rawPath = rawPath,
+                                queryParams = queryParams,
+                                headers = headers,
+                                output = output,
+                                keepAlive = keepAlive
+                            )
+                        }
+                        method == "POST" && rawPath == "/stream-request" -> {
+                            handleStreamRequest(senderIp, headers, input, output, keepAlive)
+                        }
+                        method == "POST" && rawPath == "/stream-stop" -> {
+                            handleStreamStop(headers, input, output, keepAlive)
                         }
                         else -> {
                             sendJson(output, 404, "Not Found", JSONObject().put("error", "Unknown endpoint"), keepAlive = keepAlive)
@@ -648,6 +780,327 @@ class LocalDropHttpServer(
         return true
     }
 
+    private fun handleStreamRequest(
+        senderIp: String,
+        headers: Map<String, String>,
+        input: BufferedInputStream,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        val json = readJsonBody(headers, input) ?: run {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid stream request body"), keepAlive = false)
+            return false
+        }
+
+        val senderId = json.optString("id", "").trim().take(64)
+        val senderName = json.optString("name", "").trim().take(48)
+        val streamId = json.optString("streamId", "").trim()
+        val rawFileName = json.optString("fileName", "").trim()
+        val size = json.optLong("size", -1L)
+        val rawMime = json.optString("mime", "").trim()
+        val url = json.optString("url", "").trim()
+
+        if (senderId.isEmpty() || senderName.isEmpty() || !LocalDropSecurity.isValidId(streamId) || rawFileName.isEmpty() || size < 0L) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid stream metadata"), keepAlive = keepAlive)
+            return true
+        }
+        val safeFileName = LocalDropSecurity.sanitizeFileName(rawFileName)
+        val resolvedMime = LocalDropSecurity.inferMediaMime(safeFileName, rawMime)
+        if (!LocalDropSecurity.isMediaMime(resolvedMime)) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Only video or audio streams are supported"), keepAlive = keepAlive)
+            return true
+        }
+        if (!LocalDropSecurity.isValidStreamUrl(url)) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid stream URL"), keepAlive = keepAlive)
+            return true
+        }
+
+        val senderPort = runCatching {
+            val parsed = java.net.URI(url)
+            if (parsed.port in 1024..65535) parsed.port else port
+        }.getOrDefault(port)
+
+        val requestId = LocalDropSecurity.generateId("sreq")
+        val deferred = CompletableDeferred<Pair<Boolean, String?>>()
+        pendingStreamApprovals[requestId] = PendingStreamApproval(requestId, streamId, deferred)
+        val expiresAtMs = System.currentTimeMillis() + STREAM_REQUEST_TIMEOUT_MS
+
+        onIncomingStreamRequest(
+            mapOf(
+                "requestId" to requestId,
+                "senderIp" to senderIp,
+                "senderPort" to senderPort,
+                "id" to senderId,
+                "name" to senderName,
+                "streamId" to streamId,
+                "fileName" to safeFileName,
+                "size" to size.toDouble(),
+                "mime" to resolvedMime,
+                "url" to url,
+                "expiresAtMs" to expiresAtMs.toDouble()
+            )
+        )
+
+        val decision = runBlocking {
+            withTimeoutOrNull(STREAM_REQUEST_TIMEOUT_MS) { deferred.await() }
+        } ?: run {
+            pendingStreamApprovals.remove(requestId)
+            onStreamStopped(streamId, "Stream request expired")
+            false to "Stream request timed out"
+        }
+
+        if (!decision.first) {
+            sendJson(
+                output,
+                403,
+                "Forbidden",
+                JSONObject().put("error", decision.second ?: "Declined by recipient"),
+                keepAlive = keepAlive
+            )
+            return true
+        }
+
+        sendJson(
+            output,
+            200,
+            "OK",
+            JSONObject().put("ok", true).put("accepted", true),
+            keepAlive = keepAlive
+        )
+        return true
+    }
+
+    private fun handleStreamStop(
+        headers: Map<String, String>,
+        input: BufferedInputStream,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        val json = readJsonBody(headers, input) ?: run {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid stream-stop body"), keepAlive = false)
+            return false
+        }
+        val streamId = json.optString("streamId", "").trim()
+        if (!LocalDropSecurity.isValidId(streamId)) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid streamId"), keepAlive = keepAlive)
+            return true
+        }
+
+        // Disable outgoing stream if we are the sender.
+        val stoppedOutgoing = stopOutgoingStream(streamId)
+
+        // Cancel any pending incoming prompt if we are the receiver waiting on user decision.
+        val matchingPending = pendingStreamApprovals.values.filter { it.streamId == streamId }
+        matchingPending.forEach {
+            pendingStreamApprovals.remove(it.requestId)
+            it.deferred.complete(false to "Stream stopped by sender")
+        }
+
+        val reason = if (stoppedOutgoing != null) "Stopped by receiver" else "Stream stopped by sender"
+        onStreamStopped(streamId, reason)
+        sendJson(output, 200, "OK", JSONObject().put("ok", true), keepAlive = keepAlive)
+        return true
+    }
+
+    private fun handleStreamMedia(
+        isHead: Boolean,
+        rawPath: String,
+        queryParams: Map<String, String>,
+        headers: Map<String, String>,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        val tail = rawPath.removePrefix("/stream/")
+        val slashIdx = tail.indexOf('/')
+        if (slashIdx <= 0 || slashIdx >= tail.length - 1 || tail.indexOf('/', slashIdx + 1) != -1) {
+            sendJson(output, 404, "Not Found", JSONObject().put("error", "Stream not found"), keepAlive = false)
+            return false
+        }
+
+        val streamId = tail.substring(0, slashIdx)
+        val encodedFileName = tail.substring(slashIdx + 1)
+        if (!LocalDropSecurity.isValidId(streamId)) {
+            sendJson(output, 404, "Not Found", JSONObject().put("error", "Stream not found"), keepAlive = false)
+            return false
+        }
+
+        val session = outgoingStreams[streamId]
+        if (session == null || session.stopped.get()) {
+            sendJson(output, 404, "Not Found", JSONObject().put("error", "Stream is not active"), keepAlive = false)
+            return false
+        }
+
+        val providedKey = queryParams["key"].orEmpty()
+        if (!LocalDropSecurity.constantTimeEquals(session.key, providedKey)) {
+            sendJson(output, 403, "Forbidden", JSONObject().put("error", "Invalid stream key"), keepAlive = false)
+            return false
+        }
+
+        val requestedFileName = LocalDropSecurity.decodePathSegment(encodedFileName)
+        if (
+            requestedFileName != session.fileName ||
+            requestedFileName.contains('/') ||
+            requestedFileName.contains('\\') ||
+            requestedFileName.contains('\u0000')
+        ) {
+            sendJson(output, 403, "Forbidden", JSONObject().put("error", "Requested file does not match active stream"), keepAlive = false)
+            return false
+        }
+
+        val totalSize = resolveActualFileSize(session.uriString, session.size)
+        val rangeResult = LocalDropSecurity.parseRangeHeader(headers["range"], totalSize)
+        if (rangeResult is LocalDropSecurity.RangeRequest.Invalid) {
+            val header = buildString {
+                append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                append("Content-Range: bytes */$totalSize\r\n")
+                append("Accept-Ranges: bytes\r\n")
+                append("Content-Length: 0\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            output.flush()
+            return false
+        }
+
+        val isPartial = rangeResult is LocalDropSecurity.RangeRequest.Partial
+        val start = when (rangeResult) {
+            is LocalDropSecurity.RangeRequest.Full -> rangeResult.start
+            is LocalDropSecurity.RangeRequest.Partial -> rangeResult.start
+            LocalDropSecurity.RangeRequest.Invalid -> 0L
+        }
+        val end = when (rangeResult) {
+            is LocalDropSecurity.RangeRequest.Full -> rangeResult.end
+            is LocalDropSecurity.RangeRequest.Partial -> rangeResult.end
+            LocalDropSecurity.RangeRequest.Invalid -> -1L
+        }
+        val contentLength = if (end >= start && totalSize > 0L) (end - start + 1L) else 0L
+        val statusCode = if (isPartial) 206 else 200
+        val reason = if (isPartial) "Partial Content" else "OK"
+        val safeMime = session.mime.replace("\r", "").replace("\n", "")
+
+        val header = buildString {
+            append("HTTP/1.1 $statusCode $reason\r\n")
+            append("Content-Type: $safeMime\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            append("Content-Length: $contentLength\r\n")
+            if (isPartial) {
+                append("Content-Range: bytes $start-$end/$totalSize\r\n")
+            }
+            append("Cache-Control: no-store\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            if (keepAlive) {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=30, max=$MAX_KEEP_ALIVE_REQUESTS\r\n\r\n")
+            } else {
+                append("Connection: close\r\n\r\n")
+            }
+        }
+
+        if (isHead || contentLength == 0L) {
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            output.flush()
+            return keepAlive
+        }
+
+        val uri = Uri.parse(session.uriString)
+        val buffer = ByteArray(STREAM_CHUNK_BUFFER_BYTES)
+
+        return try {
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            output.flush()
+
+            var streamComplete = false
+            // Prefer seekable FileDescriptor/FileChannel so Range requests seek in O(1) directly from disk.
+            val pfd = if (uri.scheme == "file") {
+                null
+            } else {
+                runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            }
+
+            if (pfd != null) {
+                pfd.use { descriptor ->
+                    FileInputStream(descriptor.fileDescriptor).use { fis ->
+                        val channel = fis.channel
+                        val seekOk = runCatching {
+                            channel.position(start)
+                            true
+                        }.getOrDefault(false)
+                        if (!seekOk && start > 0L) {
+                            skipFully(fis, start)
+                        }
+                        streamComplete = copyBounded(fis, output, contentLength, buffer, session)
+                    }
+                }
+            } else if (uri.scheme == "file") {
+                val file = File(uri.path.orEmpty())
+                if (!file.exists() || !file.isFile) {
+                    return false
+                }
+                FileInputStream(file).use { fis ->
+                    if (start > 0L) {
+                        fis.channel.position(start)
+                    }
+                    streamComplete = copyBounded(fis, output, contentLength, buffer, session)
+                }
+            } else {
+                val inputStream = context.contentResolver.openInputStream(uri) ?: return false
+                inputStream.use { rawIn ->
+                    if (start > 0L) {
+                        skipFully(rawIn, start)
+                    }
+                    streamComplete = copyBounded(rawIn, output, contentLength, buffer, session)
+                }
+            }
+
+            if (streamComplete) {
+                output.flush()
+                keepAlive
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            // Client disconnected or sought to a new position — close just this socket.
+            false
+        }
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val discard = ByteArray(64 * 1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val read = input.read(discard, 0, minOf(remaining, discard.size.toLong()).toInt())
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
+    }
+
+    private fun copyBounded(
+        input: InputStream,
+        output: BufferedOutputStream,
+        length: Long,
+        buffer: ByteArray,
+        session: ActiveStreamSession
+    ): Boolean {
+        var remaining = length
+        while (remaining > 0L) {
+            if (!running.get() || session.stopped.get()) {
+                return false
+            }
+            val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+            val n = input.read(buffer, 0, toRead)
+            if (n <= 0) return false
+            output.write(buffer, 0, n)
+            remaining -= n
+        }
+        return true
+    }
+
     private fun cleanupSessionParts(session: IncomingSession) {
         val baseDir = storage.partsDir().canonicalPath
         session.partFiles.values.forEach { file ->
@@ -782,5 +1235,7 @@ class LocalDropHttpServer(
     companion object {
         private const val KEEP_ALIVE_TIMEOUT_MS = 30_000
         private const val MAX_KEEP_ALIVE_REQUESTS = 100
+        private const val STREAM_REQUEST_TIMEOUT_MS = 30_000L
+        private const val STREAM_CHUNK_BUFFER_BYTES = 256 * 1024
     }
 }

@@ -39,6 +39,14 @@ import {
   sanitizeRelativePath,
   SMALL_FILE_CONCURRENCY_MAX,
   SMALL_FILE_CONCURRENCY_MIN,
+  buildM3uPlaylist,
+  buildStreamUrl,
+  inferMediaMimeType,
+  isValidStreamUrl,
+  parseHttpByteRange,
+  STREAM_REQUEST_TIMEOUT_MS,
+  StreamRequestSchema,
+  StreamStopSchema,
   TransferAcceptResponseSchema,
   TransferRequestSchema,
   TransferStatusSchema,
@@ -491,3 +499,362 @@ describe('Loopback localdrop UDP & HTTP end-to-end protocol tests', () => {
     }
   });
 });
+
+describe('LocalDrop media streaming protocol, Range seeking, and security', () => {
+  it('validates stream schemas, URLs, MIME types, Range parsing, and M3U output', () => {
+    assert.equal(STREAM_REQUEST_TIMEOUT_MS, 30_000);
+
+    const url = buildStreamUrl({
+      ip: '192.168.1.25',
+      port: HTTP_PORT,
+      streamId: 'strm_abc123',
+      fileName: 'My Movie (4K).mp4',
+      key: 'a'.repeat(64),
+    });
+    assert.equal(
+      url,
+      `http://192.168.1.25:45455/stream/strm_abc123/My%20Movie%20(4K).mp4?key=${'a'.repeat(64)}`
+    );
+    assert.equal(isValidStreamUrl(url), true);
+    assert.equal(isValidStreamUrl('file:///etc/passwd'), false);
+    assert.equal(isValidStreamUrl('content://media/external/video/1'), false);
+    assert.equal(isValidStreamUrl('javascript:alert(1)'), false);
+    assert.equal(isValidStreamUrl('http://224.0.0.167:45455/stream/a/b.mp4?key=1'), false);
+    assert.equal(isValidStreamUrl('http://192.168.1.25:45455/upload?token=1'), false);
+
+    assert.equal(inferMediaMimeType('clip.mkv', ''), 'video/x-matroska');
+    assert.equal(inferMediaMimeType('song.mp3', 'application/octet-stream'), 'audio/mpeg');
+    assert.equal(inferMediaMimeType('doc.pdf', 'application/pdf'), 'application/octet-stream');
+
+    assert.equal(
+      StreamRequestSchema.safeParse({
+        id: 'sender-1',
+        name: 'Office PC',
+        streamId: 'strm_abc123',
+        fileName: 'My Movie (4K).mp4',
+        size: 1024,
+        mime: 'video/mp4',
+        url,
+      }).success,
+      true
+    );
+    assert.equal(
+      StreamRequestSchema.safeParse({
+        id: 'sender-1',
+        name: 'Office PC',
+        streamId: 'strm_abc123',
+        fileName: 'installer.apk',
+        size: 1024,
+        mime: 'application/vnd.android.package-archive',
+        url,
+      }).success,
+      false
+    );
+    assert.equal(StreamStopSchema.safeParse({ streamId: 'strm_abc123' }).success, true);
+    assert.equal(StreamStopSchema.safeParse({ streamId: '../bad' }).success, false);
+
+    const m3u = buildM3uPlaylist('clip\r\n.mp4', `${url}\r\n`);
+    assert.equal(m3u, `#EXTM3U\n#EXTINF:-1,clip__.mp4\n${url}\n`);
+
+    assert.deepEqual(parseHttpByteRange(undefined, 1000), { kind: 'full', start: 0, end: 999 });
+    assert.deepEqual(parseHttpByteRange('bytes=0-99', 1000), { kind: 'partial', start: 0, end: 99 });
+    assert.deepEqual(parseHttpByteRange('bytes=500-', 1000), { kind: 'partial', start: 500, end: 999 });
+    assert.deepEqual(parseHttpByteRange('bytes=-250', 1000), { kind: 'partial', start: 750, end: 999 });
+    assert.deepEqual(parseHttpByteRange('bytes=900-5000', 1000), { kind: 'partial', start: 900, end: 999 });
+    assert.deepEqual(parseHttpByteRange('bytes=1000-', 1000), { kind: 'invalid' });
+    assert.deepEqual(parseHttpByteRange('bytes=500-200', 1000), { kind: 'invalid' });
+    assert.deepEqual(parseHttpByteRange('bytes=0-1, 2-3', 1000), { kind: 'invalid' });
+    assert.deepEqual(parseHttpByteRange('items=0-5', 1000), { kind: 'invalid' });
+  });
+
+  it('streams from disk with Range (206) seeking, enforces key/file confinement, and handles bidirectional stream-request/stop', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localdrop-stream-test-'));
+    const mediaPath = path.join(tmpDir, 'sample video.mp4');
+    const mediaBytes = crypto.randomBytes(1024 * 1024 + 321); // >1 MB with odd tail
+    fs.writeFileSync(mediaPath, mediaBytes);
+
+    type ActiveStream = { streamId: string; key: string; fileName: string; filePath: string; size: number; mime: string };
+    const createStreamNode = (nodeId: string, nodeName: string) => {
+      const active = new Map<string, ActiveStream>();
+      const stoppedIds: string[] = [];
+      let acceptNext = true;
+      let delayMs = 0;
+
+      const server = http.createServer(async (req, res) => {
+        const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const pathname = parsed.pathname;
+
+        if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/stream/')) {
+          const tail = pathname.slice('/stream/'.length);
+          const slashIdx = tail.indexOf('/');
+          if (slashIdx <= 0 || slashIdx >= tail.length - 1 || tail.includes('/', slashIdx + 1)) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const streamId = tail.slice(0, slashIdx);
+          const decodedName = decodeURIComponent(tail.slice(slashIdx + 1));
+          const session = active.get(streamId);
+          if (!session) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const providedKey = parsed.searchParams.get('key') ?? '';
+          const keyOk =
+            providedKey.length === session.key.length &&
+            crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(session.key));
+          if (!keyOk) {
+            res.writeHead(403);
+            res.end();
+            return;
+          }
+          if (decodedName !== session.fileName || decodedName.includes('/') || decodedName.includes('\\')) {
+            res.writeHead(403);
+            res.end();
+            return;
+          }
+
+          const range = parseHttpByteRange(req.headers.range, session.size);
+          if (range.kind === 'invalid') {
+            res.writeHead(416, {
+              'Content-Range': `bytes */${session.size}`,
+              'Accept-Ranges': 'bytes',
+            });
+            res.end();
+            return;
+          }
+          const length = range.end - range.start + 1;
+          const headers: Record<string, string | number> = {
+            'Content-Type': session.mime,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': length,
+            'Cache-Control': 'no-store',
+          };
+          if (range.kind === 'partial') {
+            headers['Content-Range'] = `bytes ${range.start}-${range.end}/${session.size}`;
+          }
+          res.writeHead(range.kind === 'partial' ? 206 : 200, headers);
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          fs.createReadStream(session.filePath, { start: range.start, end: range.end }).pipe(res);
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/stream-request') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const body = StreamRequestSchema.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          if (!body.success) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid stream request' }));
+            return;
+          }
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+          if (!acceptNext) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Declined' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, accepted: true }));
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/stream-stop') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const body = StreamStopSchema.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          if (!body.success) {
+            res.writeHead(400);
+            res.end();
+            return;
+          }
+          active.delete(body.data.streamId);
+          stoppedIds.push(body.data.streamId);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+
+      return {
+        nodeId,
+        nodeName,
+        active,
+        stoppedIds,
+        setAccept: (v: boolean) => { acceptNext = v; },
+        setDelay: (ms: number) => { delayMs = ms; },
+        server,
+        listen: async () => {
+          await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+          return (server.address() as { port: number }).port;
+        },
+        close: () => server.close(),
+      };
+    };
+
+    const mobile = createStreamNode('mobile-1', 'Pixel 9');
+    const pc = createStreamNode('pc-1', 'Office PC');
+
+    try {
+      const mobilePort = await mobile.listen();
+      const pcPort = await pc.listen();
+
+      // Direction 1: Mobile -> PC
+      const s1Id = 'strm_mob_to_pc';
+      const s1Key = crypto.randomBytes(32).toString('hex');
+      const s1Url = buildStreamUrl({
+        ip: '127.0.0.1',
+        port: mobilePort,
+        streamId: s1Id,
+        fileName: 'sample video.mp4',
+        key: s1Key,
+      });
+      mobile.active.set(s1Id, {
+        streamId: s1Id,
+        key: s1Key,
+        fileName: 'sample video.mp4',
+        filePath: mediaPath,
+        size: mediaBytes.length,
+        mime: 'video/mp4',
+      });
+
+      const req1 = await fetch(`http://127.0.0.1:${pcPort}/stream-request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: mobile.nodeId,
+          name: mobile.nodeName,
+          streamId: s1Id,
+          fileName: 'sample video.mp4',
+          size: mediaBytes.length,
+          mime: 'video/mp4',
+          url: s1Url,
+        }),
+      });
+      assert.equal(req1.status, 200);
+
+      // Security: wrong key & missing key & wrong fileName rejected
+      assert.equal((await fetch(s1Url.replace(s1Key, '0'.repeat(64)))).status, 403);
+      assert.equal((await fetch(s1Url.split('?')[0])).status, 403);
+      assert.equal((await fetch(s1Url.replace('sample%20video.mp4', 'other.mp4'))).status, 403);
+      assert.equal((await fetch(s1Url.replace('sample%20video.mp4', '..%2Fsecret.mp4'))).status, 403);
+
+      // HEAD probe
+      const headRes = await fetch(s1Url, { method: 'HEAD' });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(headRes.headers.get('content-type'), 'video/mp4');
+      assert.equal(Number(headRes.headers.get('content-length')), mediaBytes.length);
+
+      // Seeking: start, middle, open-ended, suffix, and invalid 416
+      const rStart = await fetch(s1Url, { headers: { Range: 'bytes=0-1023' } });
+      assert.equal(rStart.status, 206);
+      assert.equal(rStart.headers.get('content-range'), `bytes 0-1023/${mediaBytes.length}`);
+      assert.deepEqual(Buffer.from(await rStart.arrayBuffer()), mediaBytes.subarray(0, 1024));
+
+      const rMid = await fetch(s1Url, { headers: { Range: 'bytes=500000-501023' } });
+      assert.equal(rMid.status, 206);
+      assert.equal(rMid.headers.get('content-range'), `bytes 500000-501023/${mediaBytes.length}`);
+      assert.deepEqual(Buffer.from(await rMid.arrayBuffer()), mediaBytes.subarray(500000, 501024));
+
+      const tailStart = mediaBytes.length - 500;
+      const rOpen = await fetch(s1Url, { headers: { Range: `bytes=${tailStart}-` } });
+      assert.equal(rOpen.status, 206);
+      assert.deepEqual(Buffer.from(await rOpen.arrayBuffer()), mediaBytes.subarray(tailStart));
+
+      const rSuffix = await fetch(s1Url, { headers: { Range: 'bytes=-256' } });
+      assert.equal(rSuffix.status, 206);
+      assert.deepEqual(Buffer.from(await rSuffix.arrayBuffer()), mediaBytes.subarray(mediaBytes.length - 256));
+
+      const rBad = await fetch(s1Url, { headers: { Range: `bytes=${mediaBytes.length + 10}-` } });
+      assert.equal(rBad.status, 416);
+
+      // Stop disables URL and notifies receiver
+      mobile.active.delete(s1Id);
+      const stop1 = await fetch(`http://127.0.0.1:${pcPort}/stream-stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ streamId: s1Id }),
+      });
+      assert.equal(stop1.status, 200);
+      assert.deepEqual(pc.stoppedIds, [s1Id]);
+      assert.equal((await fetch(s1Url)).status, 404);
+
+      // Direction 2: PC -> Mobile (decline returns 403, then accept plays + receiver stop notifies sender)
+      const s2Id = 'strm_pc_to_mob';
+      const s2Key = crypto.randomBytes(32).toString('hex');
+      const s2Url = buildStreamUrl({
+        ip: '127.0.0.1',
+        port: pcPort,
+        streamId: s2Id,
+        fileName: 'sample video.mp4',
+        key: s2Key,
+      });
+      pc.active.set(s2Id, {
+        streamId: s2Id,
+        key: s2Key,
+        fileName: 'sample video.mp4',
+        filePath: mediaPath,
+        size: mediaBytes.length,
+        mime: 'video/mp4',
+      });
+
+      mobile.setAccept(false);
+      const declined = await fetch(`http://127.0.0.1:${mobilePort}/stream-request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: pc.nodeId,
+          name: pc.nodeName,
+          streamId: s2Id,
+          fileName: 'sample video.mp4',
+          size: mediaBytes.length,
+          mime: 'video/mp4',
+          url: s2Url,
+        }),
+      });
+      assert.equal(declined.status, 403);
+
+      mobile.setAccept(true);
+      const accepted = await fetch(`http://127.0.0.1:${mobilePort}/stream-request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: pc.nodeId,
+          name: pc.nodeName,
+          streamId: s2Id,
+          fileName: 'sample video.mp4',
+          size: mediaBytes.length,
+          mime: 'video/mp4',
+          url: s2Url,
+        }),
+      });
+      assert.equal(accepted.status, 200);
+
+      // Receiver fetches a Range slice, then sends POST /stream-stop back to PC
+      const pcSlice = await fetch(s2Url, { headers: { Range: 'bytes=100-199' } });
+      assert.equal(pcSlice.status, 206);
+      assert.deepEqual(Buffer.from(await pcSlice.arrayBuffer()), mediaBytes.subarray(100, 200));
+
+      const stop2 = await fetch(`http://127.0.0.1:${pcPort}/stream-stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ streamId: s2Id }),
+      });
+      assert.equal(stop2.status, 200);
+      assert.equal((await fetch(s2Url)).status, 404);
+    } finally {
+      mobile.close();
+      pc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+

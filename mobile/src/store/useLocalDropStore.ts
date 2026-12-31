@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system';
 import { create } from 'zustand';
 import {
+  NativeIncomingStreamRequest,
   NativeSaveLocation,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
@@ -10,6 +11,7 @@ import {
   DeviceInfo,
   DeviceNameSchema,
   FileDescriptor,
+  inferMediaMimeType,
   ManualIpInputSchema,
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
@@ -23,15 +25,19 @@ import {
   getNativeIdentityAndStorage,
   getNativeLocalIps,
   getNativeSaveLocation,
+  openStreamInExternalPlayer,
   requestTransferToPeer,
   resetNativeSaveFolder,
   respondToIncomingRequest,
+  respondToIncomingStreamRequest,
   sendHelloToPeer,
   setNativeCustomSaveFolder,
   setNativeSaveFolder,
   startLocalServer,
+  startNativeStream,
   startPeerDiscovery,
   stopLocalServer,
+  stopNativeStream,
   stopPeerDiscovery,
   subscribeToNativeEvents,
   updateServerDeviceName,
@@ -97,6 +103,27 @@ interface IncomingSheetState {
   payload: NativeTransferRequestPayload;
 }
 
+export interface StreamMediaSelection {
+  uri: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
+export interface ActiveStreamState {
+  streamId: string;
+  direction: 'outgoing' | 'incoming';
+  status: 'waiting' | 'active';
+  fileName: string;
+  size: number;
+  mime: string;
+  url: string;
+  peerIp: string;
+  peerPort: number;
+  peerName: string;
+  noPlayerMessage?: string | null;
+}
+
 interface LocalDropStore {
   localDeviceId: string;
   localDeviceName: string;
@@ -118,6 +145,11 @@ interface LocalDropStore {
   selectedFiles: FileDescriptor[];
   selectedPeerId: string | null;
   incoming: IncomingSheetState | null;
+  incomingStream: NativeIncomingStreamRequest | null;
+  selectedStreamMedia: StreamMediaSelection | null;
+  activeOutgoingStream: ActiveStreamState | null;
+  activeIncomingStream: ActiveStreamState | null;
+  streamNotice: string | null;
   statusBanner: string | null;
   statusBannerTone: 'info' | 'warning';
   fileProgressBySession: Record<string, Record<string, number>>;
@@ -141,6 +173,14 @@ interface LocalDropStore {
   removeSelectedFile: (fileId: string) => void;
   clearSelectedFiles: () => void;
   setSelectedPeerId: (peerId: string | null) => void;
+  setSelectedStreamMedia: (media: StreamMediaSelection | null) => void;
+  startStreamToPeer: (peerId: string) => Promise<{ ok: boolean; error?: string }>;
+  stopOutgoingStream: () => Promise<void>;
+  stopIncomingStream: () => Promise<void>;
+  acceptIncomingStream: () => Promise<void>;
+  declineIncomingStream: (reason?: string) => Promise<void>;
+  reopenIncomingStreamPlayer: () => Promise<void>;
+  clearStreamNotice: () => void;
   sendSelectedFiles: () => Promise<{ ok: boolean; error?: string }>;
   acceptIncoming: () => Promise<void>;
   declineIncoming: () => Promise<void>;
@@ -179,6 +219,11 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   selectedFiles: [],
   selectedPeerId: null,
   incoming: null,
+  incomingStream: null,
+  selectedStreamMedia: null,
+  activeOutgoingStream: null,
+  activeIncomingStream: null,
+  streamNotice: null,
   statusBanner: null,
   statusBannerTone: 'info',
   fileProgressBySession: {},
@@ -235,6 +280,53 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           saveLocationNotice: notice ?? (location.fellBack ? state.saveLocationNotice : null),
           ...(notice ? { statusBanner: notice, statusBannerTone: 'warning' as const } : {}),
         }));
+      },
+      onIncomingStreamRequest: (payload) => {
+        set({ incomingStream: payload });
+      },
+      onStreamState: (streamState) => {
+        if (streamState.status === 'stopped') {
+          set((state) => {
+            if (state.activeOutgoingStream?.streamId !== streamState.streamId) return state;
+            return {
+              activeOutgoingStream: null,
+              streamNotice: streamState.reason ?? 'Stream stopped',
+            };
+          });
+          return;
+        }
+        set({
+          activeOutgoingStream: {
+            streamId: streamState.streamId,
+            direction: 'outgoing',
+            status: streamState.status,
+            fileName: streamState.fileName ?? 'Media',
+            size: streamState.size ?? 0,
+            mime: streamState.mime ?? 'video/mp4',
+            url: streamState.url ?? '',
+            peerIp: streamState.peerIp ?? '',
+            peerPort: streamState.peerPort ?? PROTOCOL_PORT,
+            peerName: streamState.peerName ?? 'Nearby device',
+          },
+          streamNotice: null,
+        });
+      },
+      onStreamStopped: ({ streamId, reason }) => {
+        set((state) => {
+          const clearedPrompt = state.incomingStream?.streamId === streamId;
+          const clearedOut = state.activeOutgoingStream?.streamId === streamId;
+          const clearedIn = state.activeIncomingStream?.streamId === streamId;
+          if (!clearedPrompt && !clearedOut && !clearedIn) return state;
+          const msg = reason || 'Stream stopped';
+          return {
+            incomingStream: clearedPrompt ? null : state.incomingStream,
+            activeOutgoingStream: clearedOut ? null : state.activeOutgoingStream,
+            activeIncomingStream: clearedIn ? null : state.activeIncomingStream,
+            streamNotice: msg,
+            statusBanner: msg,
+            statusBannerTone: 'info' as const,
+          };
+        });
       },
       onProgress: (event: NativeTransferProgressPayload) => {
         set((state) => {
@@ -551,6 +643,182 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
 
   clearSelectedFiles: () => set({ selectedFiles: [] }),
   setSelectedPeerId: (peerId) => set({ selectedPeerId: peerId }),
+
+  setSelectedStreamMedia: (media) => set({ selectedStreamMedia: media, streamNotice: null }),
+  clearStreamNotice: () => set({ streamNotice: null }),
+
+  startStreamToPeer: async (peerId) => {
+    const { selectedStreamMedia, peers, activeOutgoingStream } = get();
+    if (!selectedStreamMedia) {
+      return { ok: false, error: 'Pick a video or audio file first.' };
+    }
+    const peer = peers.find((p) => p.id === peerId);
+    if (!peer) {
+      return { ok: false, error: 'Choose a nearby device first.' };
+    }
+    if (activeOutgoingStream) {
+      await stopNativeStream(
+        activeOutgoingStream.streamId,
+        activeOutgoingStream.peerIp,
+        activeOutgoingStream.peerPort
+      ).catch(() => undefined);
+    }
+
+    const safeName = sanitizeFileName(selectedStreamMedia.name);
+    const mime = inferMediaMimeType(safeName, selectedStreamMedia.mime);
+    if (!mime.startsWith('video/') && !mime.startsWith('audio/')) {
+      return { ok: false, error: 'Only video or audio files can be streamed.' };
+    }
+
+    set({ streamNotice: null });
+    try {
+      const result = await startNativeStream({
+        peer,
+        uriString: selectedStreamMedia.uri,
+        fileName: safeName,
+        size: selectedStreamMedia.size,
+        mime,
+      });
+      if (!result.ok || !result.accepted) {
+        const msg = result.reason || 'Stream declined or expired';
+        set({
+          activeOutgoingStream: null,
+          streamNotice: msg,
+          statusBanner: msg,
+          statusBannerTone: 'warning',
+        });
+        return { ok: false, error: msg };
+      }
+      set({
+        activeOutgoingStream: {
+          streamId: result.streamId,
+          direction: 'outgoing',
+          status: 'active',
+          fileName: result.fileName ?? safeName,
+          size: result.size ?? selectedStreamMedia.size,
+          mime: result.mime ?? mime,
+          url: result.url ?? '',
+          peerIp: peer.ip,
+          peerPort: peer.port,
+          peerName: peer.name,
+        },
+        statusBanner: `Streaming to ${peer.name}`,
+        statusBannerTone: 'info',
+      });
+      return { ok: true };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not start stream';
+      set({
+        activeOutgoingStream: null,
+        streamNotice: msg,
+        statusBanner: msg,
+        statusBannerTone: 'warning',
+      });
+      return { ok: false, error: msg };
+    }
+  },
+
+  stopOutgoingStream: async () => {
+    const active = get().activeOutgoingStream;
+    if (!active) return;
+    set({
+      activeOutgoingStream: null,
+      streamNotice: 'Stream stopped',
+      statusBanner: 'Stream stopped',
+      statusBannerTone: 'info',
+    });
+    await stopNativeStream(active.streamId, active.peerIp, active.peerPort).catch(() => undefined);
+  },
+
+  stopIncomingStream: async () => {
+    const active = get().activeIncomingStream;
+    if (!active) return;
+    set({
+      activeIncomingStream: null,
+      streamNotice: 'Stream stopped',
+      statusBanner: 'Stream stopped',
+      statusBannerTone: 'info',
+    });
+    await stopNativeStream(active.streamId, active.peerIp, active.peerPort).catch(() => undefined);
+  },
+
+  acceptIncomingStream: async () => {
+    const req = get().incomingStream;
+    if (!req) return;
+    set({ incomingStream: null });
+
+    const accepted = await respondToIncomingStreamRequest(req.requestId, true).catch(() => false);
+    if (!accepted) {
+      const msg = 'Stream request expired or was stopped';
+      set({ statusBanner: msg, statusBannerTone: 'warning', streamNotice: msg });
+      return;
+    }
+
+    const activeState: ActiveStreamState = {
+      streamId: req.streamId,
+      direction: 'incoming',
+      status: 'active',
+      fileName: req.fileName,
+      size: req.size,
+      mime: req.mime,
+      url: req.url,
+      peerIp: req.senderIp,
+      peerPort: req.senderPort || PROTOCOL_PORT,
+      peerName: req.name,
+      noPlayerMessage: null,
+    };
+    set({ activeIncomingStream: activeState });
+
+    const openRes = await openStreamInExternalPlayer(req.url, req.mime, req.fileName);
+    if (!openRes.opened) {
+      const msg =
+        openRes.message ||
+        (openRes.noPlayer
+          ? 'No media player can open this stream. Install VLC to play it.'
+          : 'Could not open a media player for this stream.');
+      set((state) => ({
+        activeIncomingStream:
+          state.activeIncomingStream?.streamId === req.streamId
+            ? { ...state.activeIncomingStream, noPlayerMessage: msg }
+            : state.activeIncomingStream,
+        streamNotice: msg,
+        statusBanner: msg,
+        statusBannerTone: 'warning',
+      }));
+    } else {
+      set({
+        statusBanner: `Opening ${req.fileName} in media player`,
+        statusBannerTone: 'info',
+      });
+    }
+  },
+
+  declineIncomingStream: async (reason = 'Declined by user') => {
+    const req = get().incomingStream;
+    if (!req) return;
+    set({ incomingStream: null });
+    await respondToIncomingStreamRequest(req.requestId, false, reason).catch(() => undefined);
+    set({ statusBanner: 'Stream declined', statusBannerTone: 'info' });
+  },
+
+  reopenIncomingStreamPlayer: async () => {
+    const active = get().activeIncomingStream;
+    if (!active) return;
+    const openRes = await openStreamInExternalPlayer(active.url, active.mime, active.fileName);
+    if (!openRes.opened) {
+      const msg =
+        openRes.message ||
+        'No media player can open this stream. Install VLC to play it.';
+      set((state) => ({
+        activeIncomingStream: state.activeIncomingStream
+          ? { ...state.activeIncomingStream, noPlayerMessage: msg }
+          : null,
+        streamNotice: msg,
+        statusBanner: msg,
+        statusBannerTone: 'warning',
+      }));
+    }
+  },
 
   sendSelectedFiles: async () => {
     const { selectedFiles, selectedPeerId, peers, localDeviceId, localDeviceName, localPort } =

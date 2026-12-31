@@ -402,6 +402,113 @@ class LocalDropHttpClient(
         }
     }
 
+    fun getBestLocalIpForPeer(peerIp: String): String {
+        val ips = getLocalWifiIps()
+        if (ips.isEmpty()) return "0.0.0.0"
+        val peerPrefix = peerIp.substringBeforeLast('.', "")
+        if (peerPrefix.isNotEmpty()) {
+            val sameSubnet = ips.firstOrNull { it.substringBeforeLast('.', "") == peerPrefix }
+            if (sameSubnet != null) return sameSubnet
+        }
+        return ips.first()
+    }
+
+    fun sendStreamRequest(
+        ip: String,
+        port: Int,
+        senderId: String,
+        senderName: String,
+        streamId: String,
+        fileName: String,
+        size: Long,
+        mime: String,
+        url: String
+    ): Map<String, Any?> {
+        require(LocalDropSecurity.isValidLanIpv4(ip)) { "Invalid peer IP" }
+        val safePort = port.coerceIn(1024, 65535)
+        val payload = JSONObject()
+            .put("id", senderId)
+            .put("name", senderName)
+            .put("streamId", streamId)
+            .put("fileName", fileName)
+            .put("size", size)
+            .put("mime", mime)
+            .put("url", url)
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+
+        val endpoint = URL("http://$ip:$safePort/stream-request")
+        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 8_000
+            readTimeout = 35_000 // receiver expires stream requests after 30s
+            useCaches = false
+            setFixedLengthStreamingMode(bytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+
+        return try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            val text = readAndCloseBody(conn, code)
+            val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
+            if (code in 200..299) {
+                mapOf(
+                    "accepted" to true,
+                    "status" to code,
+                    "reason" to null
+                )
+            } else {
+                val reason = json.optString("error", "").ifEmpty {
+                    when (code) {
+                        403 -> "Stream declined or expired"
+                        else -> "Stream request failed (HTTP $code)"
+                    }
+                }
+                mapOf(
+                    "accepted" to false,
+                    "status" to code,
+                    "reason" to reason
+                )
+            }
+        } catch (e: Exception) {
+            conn.disconnect()
+            throw e
+        }
+    }
+
+    fun sendStreamStop(ip: String, port: Int, streamId: String) {
+        if (!LocalDropSecurity.isValidLanIpv4(ip) || !LocalDropSecurity.isValidId(streamId)) {
+            return
+        }
+        val safePort = port.coerceIn(1024, 65535)
+        val bytes = JSONObject()
+            .put("streamId", streamId)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val endpoint = URL("http://$ip:$safePort/stream-stop")
+        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 3_000
+            readTimeout = 3_000
+            useCaches = false
+            setFixedLengthStreamingMode(bytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            readAndCloseBody(conn, code)
+        } catch (_: Exception) {
+            conn.disconnect()
+        }
+    }
+
     private fun readAndCloseBody(conn: HttpURLConnection, code: Int): String {
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         return stream?.bufferedReader()?.use { it.readText() }.orEmpty()

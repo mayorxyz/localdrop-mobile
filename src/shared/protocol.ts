@@ -21,6 +21,7 @@ export const DEFAULT_STREAM_BUFFER_BYTES = 1024 * 1024;
 export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 export const PROGRESS_THROTTLE_HZ = 4;
 export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
+export const STREAM_REQUEST_TIMEOUT_MS = 30_000;
 
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -390,3 +391,149 @@ export function createProgressThrottle(minIntervalMs = PROGRESS_MIN_INTERVAL_MS)
     return false;
   };
 }
+
+const STREAM_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidLanIpv4Address(ip: string): boolean {
+  const trimmed = ip.trim();
+  if (!IPV4_REGEX.test(trimmed)) return false;
+  const first = Number(trimmed.split('.')[0]);
+  return first > 0 && first < 224;
+}
+
+export function isValidStreamUrl(rawUrl: string): boolean {
+  if (!rawUrl || /[\u0000-\u001F\u007F]/.test(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:') return false;
+    if (!isValidLanIpv4Address(parsed.hostname)) return false;
+    const port = parsed.port ? Number(parsed.port) : 80;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+    if (!parsed.pathname.startsWith('/stream/')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function inferMediaMimeType(fileName: string, providedMime = ''): string {
+  const clean = providedMime.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (clean.startsWith('video/') || clean.startsWith('audio/')) {
+    return clean;
+  }
+  const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
+  const map: Record<string, string> = {
+    mp4: 'video/mp4',
+    m4v: 'video/mp4',
+    mov: 'video/quicktime',
+    mkv: 'video/x-matroska',
+    webm: 'video/webm',
+    avi: 'video/x-msvideo',
+    ts: 'video/mp2t',
+    wmv: 'video/x-ms-wmv',
+    flv: 'video/x-flv',
+    '3gp': 'video/3gpp',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    flac: 'audio/flac',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    opus: 'audio/opus',
+    wma: 'audio/x-ms-wma',
+  };
+  return map[ext] ?? 'application/octet-stream';
+}
+
+export function isSupportedStreamMedia(fileName: string, mime = ''): boolean {
+  const resolved = inferMediaMimeType(fileName, mime);
+  return resolved.startsWith('video/') || resolved.startsWith('audio/');
+}
+
+export const StreamRequestSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
+  streamId: z.string().regex(STREAM_ID_REGEX, 'Invalid stream ID'),
+  fileName: z.string().trim().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mime: z.string().trim().min(1).max(128).refine(
+    (v) => v.toLowerCase().startsWith('video/') || v.toLowerCase().startsWith('audio/'),
+    'Only video or audio streams are supported'
+  ),
+  url: z.string().min(1).max(2048).refine(isValidStreamUrl, 'Invalid stream URL'),
+});
+export type StreamRequestPayload = z.infer<typeof StreamRequestSchema>;
+
+export const StreamStopSchema = z.object({
+  streamId: z.string().regex(STREAM_ID_REGEX, 'Invalid stream ID'),
+});
+export type StreamStopPayload = z.infer<typeof StreamStopSchema>;
+
+export function buildStreamUrl(params: {
+  ip: string;
+  port: number;
+  streamId: string;
+  fileName: string;
+  key: string;
+}): string {
+  const safeName = sanitizeFileName(params.fileName);
+  const encodedName = encodeURIComponent(safeName);
+  const encodedKey = encodeURIComponent(params.key);
+  return `http://${params.ip}:${params.port}/stream/${params.streamId}/${encodedName}?key=${encodedKey}`;
+}
+
+export function buildM3uPlaylist(fileName: string, url: string): string {
+  const safeTitle = sanitizeFileName(fileName).replace(/[\r\n]/g, ' ');
+  const safeUrl = url.replace(/[\r\n]/g, '');
+  return `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${safeUrl}\n`;
+}
+
+export type ParsedByteRange =
+  | { kind: 'full'; start: number; end: number }
+  | { kind: 'partial'; start: number; end: number }
+  | { kind: 'invalid' };
+
+export function parseHttpByteRange(
+  rangeHeader: string | null | undefined,
+  totalSize: number
+): ParsedByteRange {
+  if (!rangeHeader || rangeHeader.trim().length === 0) {
+    return { kind: 'full', start: 0, end: Math.max(-1, totalSize - 1) };
+  }
+  const trimmed = rangeHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) return { kind: 'invalid' };
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(',') || !spec.includes('-')) return { kind: 'invalid' };
+  if (totalSize <= 0) return { kind: 'invalid' };
+
+  const dashIdx = spec.indexOf('-');
+  const startStr = spec.slice(0, dashIdx).trim();
+  const endStr = spec.slice(dashIdx + 1).trim();
+
+  if (startStr === '') {
+    const suffix = Number(endStr);
+    if (!/^\d+$/.test(endStr) || !Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { kind: 'invalid' };
+    }
+    const start = Math.max(0, totalSize - suffix);
+    return { kind: 'partial', start, end: totalSize - 1 };
+  }
+
+  if (!/^\d+$/.test(startStr)) return { kind: 'invalid' };
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: 'invalid' };
+  }
+
+  if (endStr === '') {
+    return { kind: 'partial', start, end: totalSize - 1 };
+  }
+
+  if (!/^\d+$/.test(endStr)) return { kind: 'invalid' };
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'partial', start, end: Math.min(rawEnd, totalSize - 1) };
+}
+

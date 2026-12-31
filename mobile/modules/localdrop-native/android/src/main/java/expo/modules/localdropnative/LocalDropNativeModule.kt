@@ -1,6 +1,9 @@
 package expo.modules.localdropnative
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
@@ -9,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class LocalDropNativeModule : Module() {
     private var server: LocalDropHttpServer? = null
@@ -17,6 +21,7 @@ class LocalDropNativeModule : Module() {
     private var storage: LocalDropStorage? = null
     private var wifiLock: LocalDropWifiLock? = null
     private var currentHttpPort: Int = LocalDropDiscovery.HTTP_PORT
+    private val streamStopExecutor = Executors.newSingleThreadExecutor()
 
     private val identityPrefs by lazy {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
@@ -122,7 +127,10 @@ class LocalDropNativeModule : Module() {
             "onServerState",
             "onPeerDiscovered",
             "onPeerLost",
-            "onSaveLocationChanged"
+            "onSaveLocationChanged",
+            "onIncomingStreamRequest",
+            "onStreamState",
+            "onStreamStopped"
         )
 
         AsyncFunction("getLocalDeviceId") {
@@ -178,7 +186,25 @@ class LocalDropNativeModule : Module() {
             val saveStorage = ensureStorage()
             saveStorage.ensureDefaultFolder()
 
+            val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+            LocalDropStreamService.onStopRequested = {
+                val active = server?.stopAllOutgoingStreams().orEmpty()
+                active.forEach { session ->
+                    streamStopExecutor.execute {
+                        ensureClient().sendStreamStop(session.peerIp, session.peerPort, session.streamId)
+                    }
+                    sendEvent(
+                        "onStreamStopped",
+                        mapOf(
+                            "streamId" to session.streamId,
+                            "reason" to "Stopped from notification"
+                        )
+                    )
+                }
+            }
+
             val httpServer = server ?: LocalDropHttpServer(
+                context = ctx.applicationContext,
                 port = safePort,
                 deviceId = localDeviceId,
                 deviceName = activeName,
@@ -207,7 +233,20 @@ class LocalDropNativeModule : Module() {
                     }
                 },
                 onIncomingRequest = { payload -> sendEvent("onIncomingRequest", payload) },
-                onProgress = { payload -> sendEvent("onTransferProgress", payload) }
+                onProgress = { payload -> sendEvent("onTransferProgress", payload) },
+                onIncomingStreamRequest = { payload -> sendEvent("onIncomingStreamRequest", payload) },
+                onStreamStopped = { streamId, reason ->
+                    if (server?.hasActiveOutgoingStreams() != true) {
+                        appContext.reactContext?.let { LocalDropStreamService.stop(it) }
+                    }
+                    sendEvent(
+                        "onStreamStopped",
+                        mapOf(
+                            "streamId" to streamId,
+                            "reason" to reason
+                        )
+                    )
+                }
             ).also { server = it }
 
             httpServer.updateDeviceName(activeName)
@@ -222,6 +261,7 @@ class LocalDropNativeModule : Module() {
         }
 
         AsyncFunction("stopServer") {
+            appContext.reactContext?.let { LocalDropStreamService.stop(it) }
             server?.stop()
             server = null
             val ips = ensureClient().getLocalWifiIps()
@@ -359,7 +399,227 @@ class LocalDropNativeModule : Module() {
             }
         }
 
+        AsyncFunction("startStream").Coroutine { params: Map<String, Any?> ->
+            val peerIp = (params["ip"] as? String)?.trim()
+                ?: throw IllegalArgumentException("Missing peer IP")
+            val peerPort = (params["port"] as? Number)?.toInt() ?: LocalDropDiscovery.HTTP_PORT
+            val peerName = (params["peerName"] as? String)?.trim().orEmpty().ifEmpty { "Nearby device" }
+            val uriString = (params["uriString"] as? String)?.trim()
+                ?: throw IllegalArgumentException("Missing media file URI")
+            val fileName = (params["fileName"] as? String)?.trim()
+                ?: throw IllegalArgumentException("Missing media file name")
+            val size = (params["size"] as? Number)?.toLong() ?: 0L
+            val mime = params["mime"] as? String
+
+            val httpServer = server ?: throw IllegalStateException("Local server is not running")
+            val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+            require(LocalDropSecurity.isValidLanIpv4(peerIp)) { "Invalid peer IP address" }
+
+            val localIp = ensureClient().getBestLocalIpForPeer(peerIp)
+            if (localIp == "0.0.0.0") {
+                throw IllegalStateException("No local Wi-Fi or hotspot IP found")
+            }
+
+            val streamId = LocalDropSecurity.generateId("strm")
+            val key = LocalDropSecurity.generateToken()
+            val session = httpServer.registerOutgoingStream(
+                streamId = streamId,
+                key = key,
+                uriString = uriString,
+                fileName = fileName,
+                size = size,
+                mime = mime.orEmpty(),
+                peerIp = peerIp,
+                peerPort = peerPort,
+                peerName = peerName
+            )
+
+            val encodedName = LocalDropSecurity.encodePathSegment(session.fileName)
+            val streamUrl = "http://$localIp:$currentHttpPort/stream/${session.streamId}/$encodedName?key=$key"
+
+            LocalDropStreamService.start(ctx.applicationContext, session.fileName, session.peerName)
+
+            sendEvent(
+                "onStreamState",
+                mapOf(
+                    "streamId" to session.streamId,
+                    "status" to "waiting",
+                    "fileName" to session.fileName,
+                    "size" to session.size.toDouble(),
+                    "mime" to session.mime,
+                    "url" to streamUrl,
+                    "peerIp" to peerIp,
+                    "peerPort" to peerPort,
+                    "peerName" to peerName
+                )
+            )
+
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ensureClient().sendStreamRequest(
+                        ip = peerIp,
+                        port = peerPort,
+                        senderId = localDeviceId,
+                        senderName = resolvedDeviceName(),
+                        streamId = session.streamId,
+                        fileName = session.fileName,
+                        size = session.size,
+                        mime = session.mime,
+                        url = streamUrl
+                    )
+                }
+                val accepted = res["accepted"] as? Boolean ?: false
+                val status = (res["status"] as? Number)?.toInt() ?: 0
+                val reason = res["reason"] as? String
+
+                if (!accepted || session.stopped.get()) {
+                    httpServer.stopOutgoingStream(session.streamId)
+                    if (!httpServer.hasActiveOutgoingStreams()) {
+                        LocalDropStreamService.stop(ctx.applicationContext)
+                    }
+                    sendEvent(
+                        "onStreamState",
+                        mapOf(
+                            "streamId" to session.streamId,
+                            "status" to "stopped",
+                            "reason" to (reason ?: "Stream declined")
+                        )
+                    )
+                    mapOf(
+                        "ok" to false,
+                        "accepted" to false,
+                        "streamId" to session.streamId,
+                        "status" to status,
+                        "reason" to (reason ?: "Stream declined")
+                    )
+                } else {
+                    sendEvent(
+                        "onStreamState",
+                        mapOf(
+                            "streamId" to session.streamId,
+                            "status" to "active",
+                            "fileName" to session.fileName,
+                            "size" to session.size.toDouble(),
+                            "mime" to session.mime,
+                            "url" to streamUrl,
+                            "peerIp" to peerIp,
+                            "peerPort" to peerPort,
+                            "peerName" to peerName
+                        )
+                    )
+                    mapOf(
+                        "ok" to true,
+                        "accepted" to true,
+                        "streamId" to session.streamId,
+                        "fileName" to session.fileName,
+                        "size" to session.size.toDouble(),
+                        "mime" to session.mime,
+                        "url" to streamUrl,
+                        "status" to status
+                    )
+                }
+            } catch (e: Exception) {
+                httpServer.stopOutgoingStream(session.streamId)
+                if (!httpServer.hasActiveOutgoingStreams()) {
+                    LocalDropStreamService.stop(ctx.applicationContext)
+                }
+                val msg = e.message ?: "Could not reach receiver"
+                sendEvent(
+                    "onStreamState",
+                    mapOf(
+                        "streamId" to session.streamId,
+                        "status" to "stopped",
+                        "reason" to msg
+                    )
+                )
+                mapOf(
+                    "ok" to false,
+                    "accepted" to false,
+                    "streamId" to session.streamId,
+                    "reason" to msg
+                )
+            }
+        }
+
+        AsyncFunction("stopStream").Coroutine { streamId: String, peerIp: String, peerPort: Int ->
+            val removed = server?.stopOutgoingStream(streamId)
+            if (server?.hasActiveOutgoingStreams() != true) {
+                appContext.reactContext?.let { LocalDropStreamService.stop(it.applicationContext) }
+            }
+            val targetIp = removed?.peerIp ?: peerIp
+            val targetPort = removed?.peerPort ?: peerPort
+            withContext(Dispatchers.IO) {
+                ensureClient().sendStreamStop(targetIp, targetPort, streamId)
+            }
+        }
+
+        AsyncFunction("respondToIncomingStream") { requestId: String, accepted: Boolean, reason: String? ->
+            server?.resolveStreamApproval(requestId, accepted, reason) ?: false
+        }
+
+        AsyncFunction("openExternalPlayer") { url: String, mime: String, fileName: String? ->
+            val ctx = appContext.reactContext ?: return@AsyncFunction mapOf(
+                "opened" to false,
+                "noPlayer" to false,
+                "message" to "App context unavailable"
+            )
+            if (!LocalDropSecurity.isValidStreamUrl(url)) {
+                return@AsyncFunction mapOf(
+                    "opened" to false,
+                    "noPlayer" to false,
+                    "message" to "Blocked invalid stream URL"
+                )
+            }
+            val safeName = LocalDropSecurity.sanitizeFileName(fileName.orEmpty().ifEmpty { "stream" })
+            val resolvedMime = LocalDropSecurity.inferMediaMime(safeName, mime)
+            if (!LocalDropSecurity.isMediaMime(resolvedMime)) {
+                return@AsyncFunction mapOf(
+                    "opened" to false,
+                    "noPlayer" to true,
+                    "message" to "No media player can open this format. Install VLC to play it."
+                )
+            }
+
+            val parsedUri = Uri.parse(url)
+            val primaryIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(parsedUri, resolvedMime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra("title", safeName)
+            }
+
+            try {
+                ctx.startActivity(primaryIntent)
+                return@AsyncFunction mapOf("opened" to true, "noPlayer" to false, "message" to null)
+            } catch (_: ActivityNotFoundException) {
+                // Retry with a broad video/* or audio/* MIME type in case a player does not list the exact subtype.
+                val fallbackMime = if (resolvedMime.startsWith("audio/")) "audio/*" else "video/*"
+                val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(parsedUri, fallbackMime)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("title", safeName)
+                }
+                return@AsyncFunction try {
+                    ctx.startActivity(fallbackIntent)
+                    mapOf("opened" to true, "noPlayer" to false, "message" to null)
+                } catch (_: ActivityNotFoundException) {
+                    mapOf(
+                        "opened" to false,
+                        "noPlayer" to true,
+                        "message" to "No media player can open this stream. Install VLC to play it."
+                    )
+                }
+            } catch (e: Exception) {
+                return@AsyncFunction mapOf(
+                    "opened" to false,
+                    "noPlayer" to false,
+                    "message" to (e.message ?: "Could not open media player")
+                )
+            }
+        }
+
         OnDestroy {
+            LocalDropStreamService.onStopRequested = null
+            appContext.reactContext?.let { LocalDropStreamService.stop(it.applicationContext) }
             discovery?.destroy()
             discovery = null
             server?.stop()
@@ -367,6 +627,7 @@ class LocalDropNativeModule : Module() {
             wifiLock?.forceRelease()
             wifiLock = null
             storage = null
+            streamStopExecutor.shutdownNow()
         }
     }
 }
