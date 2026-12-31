@@ -2,6 +2,7 @@ package expo.modules.localdropnative
 
 import android.os.Environment
 import android.os.StatFs
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
@@ -148,19 +149,19 @@ class LocalDropNativeModule : Module() {
             server?.resolveApproval(requestId, accepted, reason)
         }
 
-        AsyncFunction("fetchPeerInfo") { ip: String, port: Int ->
+        AsyncFunction("fetchPeerInfo").Coroutine { ip: String, port: Int ->
             withContext(Dispatchers.IO) {
                 ensureClient().fetchPeerInfo(ip, port)
             }
         }
 
-        AsyncFunction("requestTransfer") { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>> ->
+        AsyncFunction("requestTransfer").Coroutine { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>> ->
             withContext(Dispatchers.IO) {
                 ensureClient().requestTransfer(ip, port, sender, files)
             }
         }
 
-        AsyncFunction("uploadFile") { params: Map<String, Any?> ->
+        AsyncFunction("uploadFile").Coroutine { params: Map<String, Any?> ->
             val ip = params["ip"] as? String
                 ?: throw IllegalArgumentException("Missing peer IP")
             val port = (params["port"] as? Number)?.toInt()
@@ -193,7 +194,7 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("cancelSession") { ip: String, port: Int, sessionId: String, token: String ->
+        AsyncFunction("cancelSession").Coroutine { ip: String, port: Int, sessionId: String, token: String ->
             server?.cancelLocalSession(sessionId)
             withContext(Dispatchers.IO) {
                 ensureClient().cancelSession(ip, port, sessionId, token)
