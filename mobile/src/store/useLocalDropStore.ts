@@ -19,8 +19,8 @@ import {
   cancelNativeSession,
   fetchPeerInfoByIp,
   getNativeIdentityAndStorage,
+  requestTransferToPeer,
   respondToIncomingRequest,
-  sendFilesToPeer,
   setNativeSaveFolder,
   startLocalServer,
   startPeerDiscovery,
@@ -28,6 +28,7 @@ import {
   stopPeerDiscovery,
   subscribeToNativeEvents,
   updateServerDeviceName,
+  uploadFilesForSession,
 } from '../services/transport';
 
 export type TimelineFilter =
@@ -76,6 +77,7 @@ interface LocalDropStore {
   incoming: IncomingSheetState | null;
   statusBanner: string | null;
   fileProgressBySession: Record<string, Record<string, number>>;
+  fileStatusBySession: Record<string, Record<string, NativeTransferProgressPayload['status']>>;
 
   initNative: () => Promise<() => void>;
   shutdownNative: () => Promise<void>;
@@ -124,6 +126,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   incoming: null,
   statusBanner: null,
   fileProgressBySession: {},
+  fileStatusBySession: {},
 
   initNative: async () => {
     const unsubscribe = subscribeToNativeEvents({
@@ -171,6 +174,11 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             ...prevSessionFiles,
             [event.fileId]: event.transferredBytes,
           };
+          const prevStatuses = state.fileStatusBySession[event.sessionId] ?? {};
+          const nextStatuses = {
+            ...prevStatuses,
+            [event.fileId]: event.status,
+          };
           const sessionTotalTransferred = Object.values(nextSessionFiles).reduce(
             (sum, val) => sum + val,
             0
@@ -187,19 +195,50 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
                 ...state.fileProgressBySession,
                 [event.sessionId]: nextSessionFiles,
               },
+              fileStatusBySession: {
+                ...state.fileStatusBySession,
+                [event.sessionId]: nextStatuses,
+              },
             };
           }
 
           const updated = [...state.transfers];
           const current = updated[existingIdx];
+          const statuses = Object.values(nextStatuses);
+          const expectedFiles = Math.max(1, current.files.length);
+          const completedCount = statuses.filter((s) => s === 'completed').length;
+          const anyFailed = statuses.includes('failed');
+          const anyCancelled = statuses.includes('cancelled');
+          const anyPaused = statuses.includes('paused');
+          const anyActive = statuses.some(
+            (s) => s === 'sending' || s === 'receiving' || s === 'queued'
+          );
+          const allCompleted = completedCount >= expectedFiles;
+          const overallStatus: NativeTransferProgressPayload['status'] = allCompleted
+            ? 'completed'
+            : anyFailed
+            ? 'failed'
+            : anyCancelled && !anyActive
+            ? 'cancelled'
+            : anyPaused
+            ? 'paused'
+            : event.status === 'completed' || event.status === 'paused'
+            ? current.status === 'queued'
+              ? current.direction === 'sent'
+                ? 'sending'
+                : 'receiving'
+              : current.status
+            : event.status;
+
           updated[existingIdx] = {
             ...current,
-            status: event.status,
+            status: overallStatus,
             transferredBytes: Math.min(current.totalBytes, sessionTotalTransferred),
-            speedBytesPerSec: event.speedBytesPerSec,
-            etaSeconds: event.etaSeconds,
-            errorMessage: event.errorMessage ?? undefined,
+            speedBytesPerSec: overallStatus === 'completed' ? 0 : event.speedBytesPerSec,
+            etaSeconds: overallStatus === 'completed' ? 0 : event.etaSeconds,
+            errorMessage: event.errorMessage ?? current.errorMessage,
             savedPath: event.savedPath ?? current.savedPath,
+            verifiedSha256: event.sha256 ? true : current.verifiedSha256,
             speedHistory: [
               ...current.speedHistory.slice(-11),
               { label: nowTimeLabel(), mbps },
@@ -211,6 +250,10 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             fileProgressBySession: {
               ...state.fileProgressBySession,
               [event.sessionId]: nextSessionFiles,
+            },
+            fileStatusBySession: {
+              ...state.fileStatusBySession,
+              [event.sessionId]: nextStatuses,
             },
           };
         });
@@ -363,7 +406,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     }));
 
     try {
-      const response = await sendFilesToPeer({
+      const response = await requestTransferToPeer({
         peer,
         sender: {
           id: localDeviceId,
@@ -390,6 +433,12 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         return { ok: false, error: response.reason ?? 'Transfer declined' };
       }
 
+      const current = get().transfers.find((t) => t.id === placeholderSession);
+      if (!current || current.status === 'cancelled') {
+        await cancelNativeSession(peer, response.sessionId, response.token).catch(() => undefined);
+        return { ok: false, error: 'Transfer cancelled' };
+      }
+
       set((state) => ({
         transfers: state.transfers.map((t) =>
           t.id === placeholderSession
@@ -397,6 +446,19 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             : t
         ),
       }));
+
+      // Upload in the background so the user immediately sees live progress on
+      // the Transfers tab instead of waiting on the Send screen.
+      void uploadFilesForSession({ peer, files: selectedFiles }, response).catch((e) => {
+        const msg = e instanceof Error ? e.message : 'Transfer failed';
+        set((state) => ({
+          transfers: state.transfers.map((t) =>
+            t.id === placeholderSession && t.status !== 'cancelled' && t.status !== 'completed'
+              ? { ...t, status: 'failed', errorMessage: msg }
+              : t
+          ),
+        }));
+      });
       return { ok: true };
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Transfer failed';
@@ -412,8 +474,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   acceptIncoming: async () => {
     const incoming = get().incoming;
     if (!incoming) return;
-    const sessionId =
-      (await respondToIncomingRequest(incoming.requestId, true)) ?? incoming.requestId;
+    const sessionId = incoming.payload.sessionId ?? incoming.requestId;
 
     const peer: DeviceInfo = {
       ...incoming.payload.sender,
@@ -464,11 +525,33 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       verifiedSha256: false,
     };
 
+    // Register the record before releasing the sender so fast uploads never race
+    // ahead of the timeline entry.
     set((state) => ({
       incoming: null,
       transfers: [record, ...state.transfers],
       statusBanner: `Receiving from ${peer.name}`,
     }));
+
+    try {
+      const resolvedId = await respondToIncomingRequest(incoming.requestId, true);
+      if (!resolvedId) {
+        set((state) => ({
+          transfers: state.transfers.map((t) =>
+            t.id === record.id
+              ? { ...t, status: 'failed', errorMessage: 'Request expired before it was accepted' }
+              : t
+          ),
+        }));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not accept transfer';
+      set((state) => ({
+        transfers: state.transfers.map((t) =>
+          t.id === record.id ? { ...t, status: 'failed', errorMessage: msg } : t
+        ),
+      }));
+    }
   },
 
   declineIncoming: async () => {
@@ -501,10 +584,11 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           : t
       ),
     }));
-    const { localDeviceId, localDeviceName, localPort } = get();
+    const { localDeviceId, localDeviceName, localPort, transfers } = get();
+    const retryTarget = transfers.find((t) => t.id === transferId) ?? target;
     try {
-      const response = await sendFilesToPeer({
-        peer: target.peer,
+      const response = await requestTransferToPeer({
+        peer: retryTarget.peer,
         sender: {
           id: localDeviceId,
           name: localDeviceName,
@@ -512,7 +596,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           port: localPort,
           version: PROTOCOL_VERSION,
         },
-        files: target.files,
+        files: retryTarget.files,
       });
       if (!response.accepted) {
         set((state) => ({
@@ -533,10 +617,24 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
                 token: response.token,
                 status: 'sending',
                 transferredBytes: 0,
+                errorMessage: undefined,
               }
             : t
         ),
       }));
+      void uploadFilesForSession(
+        { peer: retryTarget.peer, files: retryTarget.files },
+        response
+      ).catch((e) => {
+        const msg = e instanceof Error ? e.message : 'Retry failed';
+        set((state) => ({
+          transfers: state.transfers.map((t) =>
+            t.id === transferId && t.status !== 'cancelled' && t.status !== 'completed'
+              ? { ...t, status: 'failed', errorMessage: msg }
+              : t
+          ),
+        }));
+      });
     } catch (e) {
       set((state) => ({
         transfers: state.transfers.map((t) =>

@@ -21,11 +21,14 @@ export default function SendScreen() {
     sendSelectedFiles,
   } = useLocalDropStore();
   const [error, setError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
 
   const pickFiles = async () => {
     const result = await DocumentPicker.getDocumentAsync({
       multiple: true,
-      copyToCacheDirectory: false, // keep zero extra copies on disk; Kotlin streams content:// URI directly
+      // Cache copies keep content available for the native Kotlin uploader,
+      // retries, and long transfers even if the picker grant is short-lived.
+      copyToCacheDirectory: true,
     });
     if (result.canceled) return;
     const mapped = result.assets.map((asset, i) => {
@@ -44,13 +47,19 @@ export default function SendScreen() {
   };
 
   const handleSend = async () => {
-    const res = await sendSelectedFiles();
-    if (!res.ok) {
-      setError(res.error ?? 'Could not send files');
-      return;
+    if (sending) return;
+    setSending(true);
+    try {
+      const res = await sendSelectedFiles();
+      if (!res.ok) {
+        setError(res.error ?? 'Could not send files');
+        return;
+      }
+      setError(null);
+      router.push('/(tabs)');
+    } finally {
+      setSending(false);
     }
-    setError(null);
-    router.push('/(tabs)');
   };
 
   const totalBytes = selectedFiles.reduce((acc, f) => acc + f.size, 0);
@@ -125,10 +134,16 @@ export default function SendScreen() {
 
         {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
-        <Pressable onPress={() => void handleSend()} style={styles.sendBtn}>
+        <Pressable
+          onPress={() => void handleSend()}
+          disabled={sending}
+          style={[styles.sendBtn, sending && styles.sendBtnDisabled]}
+        >
           <ArrowUp size={20} color={colors.ink} strokeWidth={1.75} />
           <Text style={styles.sendText}>
-            {selectedFiles.length > 0
+            {sending
+              ? 'Waiting for recipient…'
+              : selectedFiles.length > 0
               ? `Send ${selectedFiles.length} (${formatBytes(totalBytes).full})`
               : 'Send files'}
           </Text>
@@ -206,5 +221,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
   },
+  sendBtnDisabled: { opacity: 0.65 },
   sendText: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
 });

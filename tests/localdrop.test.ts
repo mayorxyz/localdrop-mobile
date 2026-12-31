@@ -27,8 +27,6 @@ import {
   TransferStatusSchema,
 } from '../src/shared/protocol';
 import { DiscoveryRegistry } from '../src/services/discoveryRegistry';
-import { PreviewMockBridge } from '../src/services/previewMockBridge';
-import type { TransferProgressEvent } from '../src/services/localDropTransport';
 
 describe('LocalDrop shared protocol validation', () => {
   it('accepts a valid PeerAnnouncement with unchanged message fields', () => {
@@ -239,74 +237,5 @@ describe('DiscoveryRegistry lifecycle rules', () => {
     assert.equal(expired.length, 1);
     assert.equal(expired[0].id, 'peer-a');
     assert.equal(registry.list().length, 0);
-  });
-});
-
-describe('PreviewMockBridge simulations (web preview only)', () => {
-  it('simulates device appearing and disappearing', async () => {
-    const bridge = new PreviewMockBridge({ tickMs: 10 });
-    const found: string[] = [];
-    const lost: string[] = [];
-
-    bridge.subscribe({
-      onPeerDiscovered: (p) => found.push(p.id),
-      onPeerLost: (e) => lost.push(e.id),
-    });
-
-    const peer = bridge.simulatePeerAppear();
-    assert.ok(found.includes(peer.id));
-
-    const removedId = bridge.simulatePeerDisappear(peer.id);
-    assert.equal(removedId, peer.id);
-    assert.ok(lost.includes(peer.id));
-
-    await bridge.stop();
-  });
-
-  it('simulates a full send and full receive to completion', async () => {
-    const bridge = new PreviewMockBridge({ tickMs: 5 });
-    const events: TransferProgressEvent[] = [];
-
-    bridge.subscribe({
-      onProgress: (ev) => events.push(ev),
-    });
-
-    const sendInfo = bridge.simulateFullSend();
-    const recvInfo = bridge.simulateFullReceive();
-
-    await new Promise((resolve) => setTimeout(resolve, 140));
-
-    const sendFinal = events.filter((e) => e.sessionId === sendInfo.sessionId).at(-1);
-    const recvFinal = events.filter((e) => e.sessionId === recvInfo.sessionId).at(-1);
-
-    assert.equal(sendFinal?.status, 'completed');
-    assert.equal(sendFinal?.transferredBytes, sendFinal?.totalBytes);
-    assert.equal(recvFinal?.status, 'completed');
-    assert.equal(recvFinal?.transferredBytes, recvFinal?.totalBytes);
-
-    await bridge.stop();
-  });
-
-  it('simulates a folder send to completion with intact folderId and nested paths', async () => {
-    const bridge = new PreviewMockBridge({ tickMs: 5 });
-    const events: TransferProgressEvent[] = [];
-
-    bridge.subscribe({
-      onProgress: (ev) => events.push(ev),
-    });
-
-    const folderInfo = bridge.simulateFolderSend();
-    assert.equal(folderInfo.folder.name, 'album');
-    assert.equal(folderInfo.folder.fileCount, folderInfo.files.length);
-    assert.ok(folderInfo.files.every((f) => f.folderId === folderInfo.folder.id));
-    assert.ok(folderInfo.files.some((f) => f.relativePath?.includes('/sub/')));
-
-    await new Promise((resolve) => setTimeout(resolve, 140));
-
-    const finalEvent = events.filter((e) => e.sessionId === folderInfo.sessionId).at(-1);
-    assert.equal(finalEvent?.status, 'completed');
-    assert.equal(finalEvent?.transferredBytes, folderInfo.folder.totalSize);
-
-    await bridge.stop();
   });
 });

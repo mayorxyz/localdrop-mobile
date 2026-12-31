@@ -1,19 +1,17 @@
 package expo.modules.localdropnative
 
-import android.os.Environment
-import android.os.StatFs
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.UUID
 
 class LocalDropNativeModule : Module() {
     private var server: LocalDropHttpServer? = null
     private var client: LocalDropHttpClient? = null
     private var discovery: LocalDropDiscovery? = null
+    private var storage: LocalDropStorage? = null
     private var wifiLock: LocalDropWifiLock? = null
     private var saveFolderKey: String = "downloads"
     private var currentDeviceName: String = "Android Phone"
@@ -45,17 +43,9 @@ class LocalDropNativeModule : Module() {
         ).also { discovery = it }
     }
 
-    private fun resolveSaveDir(): File {
-        val rootType = when (saveFolderKey) {
-            "documents" -> Environment.DIRECTORY_DOCUMENTS
-            "movies" -> Environment.DIRECTORY_MOVIES
-            "pictures" -> Environment.DIRECTORY_PICTURES
-            else -> Environment.DIRECTORY_DOWNLOADS
-        }
-        val base = Environment.getExternalStoragePublicDirectory(rootType)
-        val dir = File(base, "LocalDrop")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
+    private fun ensureStorage(): LocalDropStorage {
+        val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+        return storage ?: LocalDropStorage(ctx).also { storage = it }
     }
 
     override fun definition() = ModuleDefinition {
@@ -79,8 +69,7 @@ class LocalDropNativeModule : Module() {
 
         AsyncFunction("getFreeStorageBytes") {
             try {
-                val dir = resolveSaveDir()
-                StatFs(dir.path).availableBytes.toDouble()
+                ensureStorage().availableBytes().toDouble()
             } catch (_: Exception) {
                 0.0
             }
@@ -94,7 +83,8 @@ class LocalDropNativeModule : Module() {
                 deviceId = localDeviceId,
                 deviceName = currentDeviceName,
                 wifiLock = ensureWifiLock(),
-                saveDirProvider = { resolveSaveDir() },
+                storage = ensureStorage(),
+                saveFolderProvider = { saveFolderKey },
                 onIncomingRequest = { payload -> sendEvent("onIncomingRequest", payload) },
                 onProgress = { payload -> sendEvent("onTransferProgress", payload) }
             ).also { server = it }
@@ -208,6 +198,7 @@ class LocalDropNativeModule : Module() {
             server = null
             wifiLock?.forceRelease()
             wifiLock = null
+            storage = null
         }
     }
 }

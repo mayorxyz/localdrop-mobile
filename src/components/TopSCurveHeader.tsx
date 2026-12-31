@@ -1,21 +1,14 @@
 import React from 'react';
-import { BellRing } from 'lucide-react';
 
 interface TopSCurveHeaderProps {
   title: string;
-  onSimulateIncoming?: () => void;
-  showSimulateAction?: boolean;
 }
 
 /**
  * Dark top band (#5F605C) with a light app-name tab (#E0E0D8) joined by
  * an inverted S-curve inline SVG. Matches the calm, flat, rounded reference language.
  */
-export const TopSCurveHeader: React.FC<TopSCurveHeaderProps> = ({
-  title,
-  onSimulateIncoming,
-  showSimulateAction = false,
-}) => {
+export const TopSCurveHeader: React.FC<TopSCurveHeaderProps> = ({ title }) => {
   return (
     <header className="relative bg-[#5F605C] text-white shrink-0 pt-safe select-none">
       {/* Upper dark band breathing room */}
@@ -27,18 +20,6 @@ export const TopSCurveHeader: React.FC<TopSCurveHeaderProps> = ({
           </span>
         </div>
 
-        {/* Optional subtle trigger to test incoming bottom sheet directly on phone */}
-        {showSimulateAction && onSimulateIncoming && (
-          <button
-            type="button"
-            onClick={onSimulateIncoming}
-            aria-label="Preview incoming transfer request"
-            className="min-h-[40px] px-3 -mr-1 mb-1 rounded-full text-[12px] font-normal text-white/90 hover:bg-white/10 active:bg-white/15 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <BellRing className="w-3.5 h-3.5" strokeWidth={1.5} />
-            <span>Test incoming</span>
-          </button>
-        )}
       </div>
 
       {/* Inverted S-curve tab bar seamlessly merging into #E0E0D8 canvas */}

@@ -77,7 +77,7 @@ export default function SettingsScreen() {
         <View style={styles.noteCard}>
           <Text style={styles.title}>Transport security note</Text>
           <Text style={styles.noteBody}>
-            Stage 2 uses plain HTTP on port 53318 for local Wi-Fi testing against desktop. Every transfer still requires manual acceptance, a SecureRandom session token, sanitized filenames, and non-overwriting writes. Stage 6 adds HTTPS and PIN pairing.
+            Transfers use HTTP on your local Wi-Fi network (port 53318). Every incoming transfer requires manual acceptance, uses a random one-time session token, sanitizes filenames, and never overwrites existing files.
           </Text>
         </View>
       </ScrollView>

@@ -14,7 +14,6 @@ import {
   formatBytes,
   sanitizeRelativePath,
 } from '../shared/protocol';
-import { previewMockBridge } from '../services/previewMockBridge';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceIcon } from './DeviceIcon';
 
@@ -22,7 +21,6 @@ type FileWithRelativePath = File & { webkitRelativePath?: string };
 
 export const SendScreen: React.FC = () => {
   const {
-    bridge,
     peers,
     selectedFiles,
     selectedPeerId,
@@ -112,11 +110,6 @@ export const SendScreen: React.FC = () => {
   };
 
   const handleQuickAdd = (kind: 'files' | 'photos' | 'videos' | 'folder') => {
-    if (bridge?.mode === 'preview') {
-      addSelectedFiles(previewMockBridge.getSampleFiles(kind));
-      setError(null);
-      return;
-    }
     if (kind === 'folder') {
       folderInputRef.current?.click();
       return;

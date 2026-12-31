@@ -2,7 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BottomTabBarProps } from '@react-navigation/bottom-tabs';
-import { ArrowLeftRight, ArrowUp, Radio, Settings, Wifi } from 'lucide-react-native';
+import { ArrowLeftRight, ArrowUp, Settings, Wifi } from 'lucide-react-native';
 import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
 
 export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
@@ -12,7 +12,6 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
     { name: 'index', label: 'Transfers', Icon: ArrowLeftRight },
     { name: 'devices', label: 'Devices', Icon: Wifi },
     { name: 'send', label: 'Send', Icon: ArrowUp },
-    { name: 'stream', label: 'Stream', Icon: Radio },
     { name: 'settings', label: 'Settings', Icon: Settings },
   ];
 

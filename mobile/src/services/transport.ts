@@ -152,11 +152,10 @@ export async function respondToIncomingRequest(
   return LocalDropNativeBridge.respondToIncoming(requestId, accepted, reason);
 }
 
-export async function sendFilesToPeer(params: {
+export async function requestTransferToPeer(params: {
   peer: DeviceInfo;
   sender: PeerAnnouncement;
   files: FileDescriptor[];
-  resumeOffsets?: Record<string, number>;
 }): Promise<TransferAcceptResponse> {
   const rawAccept = await LocalDropNativeBridge.requestTransfer(
     params.peer.ip,
@@ -172,16 +171,25 @@ export async function sendFilesToPeer(params: {
       relativePath: f.relativePath,
     }))
   );
+  return TransferAcceptResponseSchema.parse(rawAccept);
+}
 
-  const accept = TransferAcceptResponseSchema.parse(rawAccept);
-  if (!accept.accepted || !accept.sessionId || !accept.token) {
-    return accept;
-  }
+export async function uploadFilesForSession(
+  params: {
+    peer: DeviceInfo;
+    files: FileDescriptor[];
+    resumeOffsets?: Record<string, number>;
+  },
+  accept: TransferAcceptResponse
+): Promise<void> {
+  if (!accept.accepted || !accept.sessionId || !accept.token) return;
 
   const { smallFiles, smallConcurrency, largeFiles } = buildTransferBatches(params.files);
 
   const uploadOne = async (file: FileDescriptor) => {
-    if (!file.uri) return;
+    if (!file.uri) {
+      throw new Error(`Missing file URI for ${file.name}`);
+    }
     await LocalDropNativeBridge.uploadFile({
       ip: params.peer.ip,
       port: params.peer.port,
@@ -216,7 +224,18 @@ export async function sendFilesToPeer(params: {
   for (const largeFile of largeFiles) {
     await uploadOne(largeFile);
   }
+}
 
+export async function sendFilesToPeer(params: {
+  peer: DeviceInfo;
+  sender: PeerAnnouncement;
+  files: FileDescriptor[];
+  resumeOffsets?: Record<string, number>;
+}): Promise<TransferAcceptResponse> {
+  const accept = await requestTransferToPeer(params);
+  if (accept.accepted && accept.sessionId && accept.token) {
+    await uploadFilesForSession(params, accept);
+  }
   return accept;
 }
 

@@ -23,6 +23,7 @@ export interface NativePeerLostPayload {
 
 export interface NativeTransferRequestPayload {
   requestId: string;
+  sessionId?: string;
   senderIp: string;
   sender: {
     id: string;

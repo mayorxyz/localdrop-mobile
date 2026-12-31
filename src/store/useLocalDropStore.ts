@@ -4,7 +4,6 @@ import {
   DeviceInfo,
   DeviceNameSchema,
   FileDescriptor,
-  FolderDescriptor,
   hasEnoughFreeSpace,
   ManualIpInputSchema,
   PROTOCOL_PORT,
@@ -135,13 +134,6 @@ interface LocalDropState {
   retryTransfer: (id: string) => Promise<void>;
   clearCompleted: () => void;
   clearAllData: () => void;
-  registerSimulatedTransfer: (params: {
-    sessionId: string;
-    peer: DeviceInfo;
-    files: FileDescriptor[];
-    direction: 'sent' | 'received';
-    folder?: FolderDescriptor;
-  }) => void;
 
   // Incoming request
   acceptIncomingRequest: () => Promise<void>;
@@ -155,9 +147,8 @@ interface LocalDropState {
 }
 
 /**
- * Pure event-driven Zustand store with ZERO hard-coded sample devices, IPs,
- * files, history, stats, or speeds. All preview mocks live solely in
- * /src/services/previewMockBridge.ts.
+ * Event-driven store with no hard-coded sample devices, files, history, stats,
+ * or speeds. All data comes from the connected bridge.
  */
 export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   bridge: null,
@@ -599,49 +590,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       devicesViewState: 'empty',
       filter: 'all',
     });
-  },
-
-  registerSimulatedTransfer: ({ sessionId, peer, files, direction, folder }) => {
-    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-    const topFolder =
-      folder ??
-      (() => {
-        const names = new Set(
-          files
-            .map((f) => (f.relativePath && f.relativePath.includes('/') ? f.relativePath.split('/')[0] : null))
-            .filter((x): x is string => Boolean(x))
-        );
-        if (names.size !== 1) return undefined;
-        return {
-          id: files[0]?.folderId ?? `fld-${sessionId}`,
-          name: Array.from(names)[0],
-          fileCount: files.length,
-          totalSize: totalBytes,
-        };
-      })();
-    const record: TransferRecord = {
-      id: sessionId,
-      sessionId,
-      direction,
-      status: direction === 'sent' ? 'sending' : 'receiving',
-      peer,
-      files,
-      folder: topFolder,
-      totalBytes,
-      transferredBytes: 0,
-      speedBytesPerSec: 0,
-      etaSeconds: null,
-      dateGroup: 'Session',
-      timestampLabel: nowTimeLabel(),
-      speedHistory: [{ label: nowTimeLabel(), mbps: 0 }],
-      resumable: true,
-      verifiedSha256: false,
-    };
-    set((state) => ({
-      transfers: [record, ...state.transfers],
-      activeTab: 'transfers',
-      filter: 'all',
-    }));
   },
 
   acceptIncomingRequest: async () => {

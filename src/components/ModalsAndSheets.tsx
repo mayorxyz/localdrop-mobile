@@ -14,7 +14,6 @@ import {
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
 } from '../shared/protocol';
-import { previewMockBridge } from '../services/previewMockBridge';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceIcon } from './DeviceIcon';
 import { QrCodeMatrix } from './QrCodeMatrix';
@@ -199,20 +198,12 @@ export const DeviceQrModal: React.FC = () => {
 };
 
 export const ScanQrModal: React.FC = () => {
-  const { showScanModal, setShowScanModal, bridge } = useLocalDropStore();
+  const { showScanModal, setShowScanModal } = useLocalDropStore();
   const [cameraGranted, setCameraGranted] = useState(false);
 
   if (!showScanModal) return null;
 
   const handleClose = () => {
-    setCameraGranted(false);
-    setShowScanModal(false);
-  };
-
-  const handleSimulateScan = () => {
-    if (bridge?.mode === 'preview') {
-      previewMockBridge.simulateQrScanPeer();
-    }
     setCameraGranted(false);
     setShowScanModal(false);
   };
@@ -276,15 +267,6 @@ export const ScanQrModal: React.FC = () => {
                 Point at the QR code on the other screen
               </p>
             </div>
-            {bridge?.mode === 'preview' && (
-              <button
-                type="button"
-                onClick={handleSimulateScan}
-                className="w-full min-h-[50px] rounded-full bg-[#EFFF4F] text-[#161616] border border-[#3A3A36] text-[15px] font-medium cursor-pointer"
-              >
-                Simulate scanned device
-              </button>
-            )}
           </div>
         )}
       </div>

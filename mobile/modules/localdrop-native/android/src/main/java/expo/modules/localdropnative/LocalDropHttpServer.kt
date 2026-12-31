@@ -52,7 +52,8 @@ class LocalDropHttpServer(
     private val deviceId: String,
     private var deviceName: String,
     private val wifiLock: LocalDropWifiLock,
-    private val saveDirProvider: () -> File,
+    private val storage: LocalDropStorage,
+    private val saveFolderProvider: () -> String,
     private val onIncomingRequest: (Map<String, Any?>) -> Unit,
     private val onProgress: (Map<String, Any?>) -> Unit
 ) {
@@ -286,8 +287,7 @@ class LocalDropHttpServer(
             }
         }
 
-        val saveDir = saveDirProvider()
-        if (!LocalDropSecurity.hasEnoughFreeSpace(saveDir, totalSize)) {
+        if (!storage.hasEnoughFreeSpace(totalSize)) {
             sendJson(
                 output,
                 507,
@@ -325,6 +325,7 @@ class LocalDropHttpServer(
         onIncomingRequest(
             mapOf(
                 "requestId" to requestId,
+                "sessionId" to sessionId,
                 "senderIp" to senderIp,
                 "sender" to mapOf(
                     "id" to senderId,
@@ -439,10 +440,10 @@ class LocalDropHttpServer(
             output.flush()
         }
 
-        val saveDir = saveDirProvider()
-        val partName = ".${sessionId}_${fileId}.part"
+        val partsDir = storage.partsDir()
+        val partName = "${sessionId}_${fileId}.part"
         val partFile = session.partFiles.getOrPut(fileId) {
-            LocalDropSecurity.resolveConfinedFile(saveDir, partName)
+            LocalDropSecurity.resolveConfinedFile(partsDir, partName)
         }
 
         // Reject resume gap past current written bytes.
@@ -525,29 +526,20 @@ class LocalDropHttpServer(
             if (!completedLoop) return false
 
             if (writtenAt >= meta.size) {
-                val finalFile = if (!meta.relativePath.isNullOrBlank() && meta.relativePath.contains('/')) {
-                    val topFolder = meta.relativePath.substringBefore('/')
-                    val subPath = meta.relativePath.substringAfter('/')
-                    val folderKey = meta.folderId ?: topFolder
-                    val rootDir = session.folderRoots.getOrPut(folderKey) {
-                        LocalDropSecurity.resolveUniqueFolderDir(saveDir, topFolder)
-                    }
-                    LocalDropSecurity.resolveConfinedNestedFile(rootDir, subPath, meta.name)
-                } else {
-                    LocalDropSecurity.resolveUniqueFile(saveDir, meta.name)
-                }
-
-                if (!partFile.renameTo(finalFile)) {
-                    partFile.copyTo(finalFile, overwrite = false)
-                    partFile.delete()
-                }
+                val saved = storage.publishPart(
+                    folderKey = saveFolderProvider(),
+                    relativePath = meta.relativePath,
+                    fileName = meta.name,
+                    mimeType = meta.mimeType,
+                    partFile = partFile
+                )
                 session.partFiles.remove(fileId)
                 val sha256Hex = digest?.digest()?.let { LocalDropSecurity.bytesToHex(it) }
-                emitProgress(sessionId, meta, "completed", meta.size, 0.0, 0.0, null, finalFile.absolutePath, sha256Hex)
+                emitProgress(sessionId, meta, "completed", meta.size, 0.0, 0.0, null, saved.displayPath, sha256Hex)
 
                 val body = JSONObject()
                     .put("ok", true)
-                    .put("savedName", finalFile.name)
+                    .put("savedName", saved.displayName)
                     .put("bytesReceived", writtenAt)
                 if (sha256Hex != null) {
                     body.put("sha256", sha256Hex)
@@ -603,7 +595,7 @@ class LocalDropHttpServer(
     }
 
     private fun cleanupSessionParts(session: IncomingSession) {
-        val baseDir = saveDirProvider().canonicalPath
+        val baseDir = storage.partsDir().canonicalPath
         session.partFiles.values.forEach { file ->
             try {
                 if (file.canonicalPath.startsWith(baseDir + File.separator) && file.exists()) {
