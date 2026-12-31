@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { X } from 'lucide-react-native';
 import { PROTOCOL_PORT } from '../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 
 interface Props {
   visible: boolean;
@@ -11,6 +12,8 @@ interface Props {
 }
 
 export function ManualIpSheet({ visible, onClose }: Props) {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const connectByManualIp = useLocalDropStore((s) => s.connectByManualIp);
   const [ip, setIp] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -65,7 +68,7 @@ export function ManualIpSheet({ visible, onClose }: Props) {
             style={styles.connectBtn}
           >
             {loading ? (
-              <ActivityIndicator color={colors.white} />
+              <ActivityIndicator color={colors.onInk} />
             ) : (
               <Text style={styles.connectText}>Connect</Text>
             )}
@@ -76,40 +79,41 @@ export function ManualIpSheet({ visible, onClose }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(22,22,22,0.45)' },
-  sheet: {
-    borderTopLeftRadius: radius.sheet,
-    borderTopRightRadius: radius.sheet,
-    backgroundColor: colors.white,
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 28,
-  },
-  handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: radius.pill, backgroundColor: 'rgba(139,140,137,0.5)', marginBottom: 16 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
-  closeBtn: { minWidth: TOUCH_TARGET_MIN, minHeight: TOUCH_TARGET_MIN, alignItems: 'center', justifyContent: 'center' },
-  subtitle: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted, marginTop: 2 },
-  input: {
-    marginTop: 16,
-    minHeight: 52,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    paddingHorizontal: 20,
-    fontFamily: fonts.regular,
-    fontSize: 16,
-    color: colors.ink,
-    fontVariant: ['tabular-nums'],
-  },
-  error: { marginTop: 8, paddingHorizontal: 8, fontFamily: fonts.regular, fontSize: 12, color: colors.error },
-  connectBtn: {
-    marginTop: 16,
-    minHeight: 52,
-    borderRadius: radius.pill,
-    backgroundColor: colors.ink,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  connectText: { fontFamily: fonts.medium, fontSize: 15, color: colors.white },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: colors.backdrop },
+    sheet: {
+      borderTopLeftRadius: radius.sheet,
+      borderTopRightRadius: radius.sheet,
+      backgroundColor: colors.white,
+      paddingHorizontal: 20,
+      paddingTop: 12,
+      paddingBottom: 28,
+    },
+    handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: radius.pill, backgroundColor: colors.handle, marginBottom: 16 },
+    header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+    title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
+    closeBtn: { minWidth: TOUCH_TARGET_MIN, minHeight: TOUCH_TARGET_MIN, alignItems: 'center', justifyContent: 'center' },
+    subtitle: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted, marginTop: 2 },
+    input: {
+      marginTop: 16,
+      minHeight: 52,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
+      paddingHorizontal: 20,
+      fontFamily: fonts.regular,
+      fontSize: 16,
+      color: colors.ink,
+      fontVariant: ['tabular-nums'],
+    },
+    error: { marginTop: 8, paddingHorizontal: 8, fontFamily: fonts.regular, fontSize: 12, color: colors.error },
+    connectBtn: {
+      marginTop: 16,
+      minHeight: 52,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    connectText: { fontFamily: fonts.medium, fontSize: 15, color: colors.onInk },
+  });

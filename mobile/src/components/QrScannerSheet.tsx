@@ -1,44 +1,22 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { X } from 'lucide-react-native';
-import { PROTOCOL_PORT } from '../shared/protocol';
+import { parseLocalDropQrPayload } from '../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 
 interface Props {
   visible: boolean;
   onClose: () => void;
 }
 
-interface LocalDropQrPayload {
-  kind?: string;
-  ip?: string;
-  port?: number;
-}
-
-function parseQrPayload(raw: string): { ip: string; port: number } | null {
-  try {
-    const payload = JSON.parse(raw) as LocalDropQrPayload;
-    if (payload.ip) {
-      return { ip: payload.ip, port: payload.port ?? PROTOCOL_PORT };
-    }
-  } catch {}
-
-  try {
-    const url = new URL(raw);
-    if (url.protocol === 'localdrop:' && url.searchParams.get('ip')) {
-      const port = Number(url.searchParams.get('port') ?? PROTOCOL_PORT);
-      return { ip: url.searchParams.get('ip') as string, port };
-    }
-  } catch {}
-
-  return null;
-}
-
 export function QrScannerSheet({ visible, onClose }: Props) {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [permission, requestPermission] = useCameraPermissions();
-  const connectByManualIp = useLocalDropStore((s) => s.connectByManualIp);
+  const connectByQrIps = useLocalDropStore((s) => s.connectByQrIps);
   const [scanned, setScanned] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -52,9 +30,9 @@ export function QrScannerSheet({ visible, onClose }: Props) {
 
   const handleBarcode = async ({ data }: { data: string }) => {
     if (scanned || loading) return;
-    const target = parseQrPayload(data);
+    const target = parseLocalDropQrPayload(data);
     if (!target) {
-      setError('This is not a valid LocalDrop QR code.');
+      setError('This is not a valid localdrop QR code.');
       setScanned(false);
       return;
     }
@@ -62,10 +40,10 @@ export function QrScannerSheet({ visible, onClose }: Props) {
     setScanned(true);
     setLoading(true);
     setError(null);
-    const result = await connectByManualIp(target.ip, target.port);
+    const result = await connectByQrIps(target.ips, target.port);
     setLoading(false);
     if (!result.ok) {
-      setError(result.error ?? 'Could not connect to this device.');
+      setError(result.error ?? 'Could not connect to any address in this QR code.');
       setScanned(false);
     } else {
       handleClose();
@@ -114,27 +92,28 @@ export function QrScannerSheet({ visible, onClose }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(22,22,22,0.45)' },
-  sheet: {
-    borderTopLeftRadius: radius.sheet,
-    borderTopRightRadius: radius.sheet,
-    backgroundColor: colors.white,
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 28,
-  },
-  handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: radius.pill, backgroundColor: 'rgba(139,140,137,0.5)', marginBottom: 16 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
-  title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
-  closeBtn: { minWidth: TOUCH_TARGET_MIN, minHeight: TOUCH_TARGET_MIN, alignItems: 'center', justifyContent: 'center' },
-  cameraFrame: { height: 340, borderRadius: radius.card, overflow: 'hidden', backgroundColor: colors.ink, justifyContent: 'center', alignItems: 'center' },
-  camera: { ...StyleSheet.absoluteFillObject },
-  scanGuide: { width: 210, height: 210, borderWidth: 2, borderColor: colors.white, borderRadius: 18 },
-  permissionCard: { minHeight: 220, borderRadius: radius.card, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', padding: 24 },
-  permissionText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', lineHeight: 20 },
-  permissionBtn: { marginTop: 16, minHeight: 48, borderRadius: radius.pill, backgroundColor: colors.ink, paddingHorizontal: 22, alignItems: 'center', justifyContent: 'center' },
-  permissionBtnText: { fontFamily: fonts.medium, fontSize: 14, color: colors.white },
-  status: { marginTop: 12 },
-  error: { marginTop: 10, fontFamily: fonts.regular, fontSize: 12, color: colors.error, textAlign: 'center' },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: colors.backdrop },
+    sheet: {
+      borderTopLeftRadius: radius.sheet,
+      borderTopRightRadius: radius.sheet,
+      backgroundColor: colors.white,
+      paddingHorizontal: 20,
+      paddingTop: 12,
+      paddingBottom: 28,
+    },
+    handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: radius.pill, backgroundColor: colors.handle, marginBottom: 16 },
+    header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
+    title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
+    closeBtn: { minWidth: TOUCH_TARGET_MIN, minHeight: TOUCH_TARGET_MIN, alignItems: 'center', justifyContent: 'center' },
+    cameraFrame: { height: 340, borderRadius: radius.card, overflow: 'hidden', backgroundColor: colors.cameraBg, justifyContent: 'center', alignItems: 'center' },
+    camera: { ...StyleSheet.absoluteFillObject },
+    scanGuide: { width: 210, height: 210, borderWidth: 2, borderColor: colors.cameraGuide, borderRadius: 18 },
+    permissionCard: { minHeight: 220, borderRadius: radius.card, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', padding: 24 },
+    permissionText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', lineHeight: 20 },
+    permissionBtn: { marginTop: 16, minHeight: 48, borderRadius: radius.pill, backgroundColor: colors.ink, paddingHorizontal: 22, alignItems: 'center', justifyContent: 'center' },
+    permissionBtnText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    status: { marginTop: 12 },
+    error: { marginTop: 10, fontFamily: fonts.regular, fontSize: 12, color: colors.error, textAlign: 'center' },
+  });

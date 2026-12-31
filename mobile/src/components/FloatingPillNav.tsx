@@ -1,12 +1,15 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { ArrowLeftRight, ArrowUp, Radio, Settings, Wifi } from 'lucide-react-native';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 
 export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
 
   const items = [
     { name: 'index', label: 'Transfers', Icon: ArrowLeftRight },
@@ -48,7 +51,7 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
                 accessibilityState={{ selected: isFocused }}
                 style={styles.sendBtn}
               >
-                <Icon size={22} color={colors.ink} strokeWidth={1.75} />
+                <Icon size={22} color={colors.onAccent} strokeWidth={1.75} />
                 <Text style={styles.sendLabel} allowFontScaling={false}>
                   Send
                 </Text>
@@ -85,59 +88,60 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
   );
 }
 
-const styles = StyleSheet.create({
-  wrap: {
-    paddingHorizontal: 12,
-    paddingTop: 8,
-    backgroundColor: colors.bg,
-  },
-  pill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    height: 64,
-    paddingHorizontal: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.white,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.2)',
-  },
-  tabBtn: {
-    flex: 1,
-    minHeight: TOUCH_TARGET_MIN,
-    minWidth: TOUCH_TARGET_MIN,
-    borderRadius: radius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  tabBtnActive: {
-    backgroundColor: colors.surface,
-  },
-  tabLabel: {
-    fontFamily: fonts.regular,
-    fontSize: 10,
-    color: colors.muted,
-    marginTop: 3,
-  },
-  tabLabelActive: {
-    fontFamily: fonts.medium,
-    color: colors.ink,
-  },
-  sendBtn: {
-    minWidth: 56,
-    minHeight: 52,
-    marginTop: -12,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-    borderWidth: 1,
-    borderColor: colors.line,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sendLabel: {
-    fontFamily: fonts.medium,
-    fontSize: 10,
-    color: colors.ink,
-    marginTop: 1,
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    wrap: {
+      paddingHorizontal: 12,
+      paddingTop: 8,
+      backgroundColor: colors.bg,
+    },
+    pill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      height: 64,
+      paddingHorizontal: 8,
+      borderRadius: radius.pill,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+    },
+    tabBtn: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      minWidth: TOUCH_TARGET_MIN,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    tabBtnActive: {
+      backgroundColor: colors.surface,
+    },
+    tabLabel: {
+      fontFamily: fonts.regular,
+      fontSize: 10,
+      color: colors.muted,
+      marginTop: 3,
+    },
+    tabLabelActive: {
+      fontFamily: fonts.medium,
+      color: colors.ink,
+    },
+    sendBtn: {
+      minWidth: 56,
+      minHeight: 52,
+      marginTop: -12,
+      borderRadius: radius.pill,
+      backgroundColor: colors.accent,
+      borderWidth: 1,
+      borderColor: colors.line,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    sendLabel: {
+      fontFamily: fonts.medium,
+      fontSize: 10,
+      color: colors.onAccent,
+      marginTop: 1,
+    },
+  });

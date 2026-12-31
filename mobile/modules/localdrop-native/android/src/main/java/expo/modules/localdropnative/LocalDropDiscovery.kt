@@ -23,51 +23,67 @@ data class DiscoveredPeerEntry(
     val ip: String,
     val port: Int,
     val version: Int,
+    val sticky: Boolean,
     @Volatile var lastSeenMs: Long
 )
 
 /**
- * Automatic LAN discovery over UDP multicast (224.0.0.167:53318)
- * with subnet broadcast fallback across all active IPv4 interfaces (Wi-Fi + hotspot).
- *
- * Protocol message (unchanged): { id, name, type, port, version }
- * - Announces immediately on start and every 3s
- * - Replies immediately when a new peer is heard
- * - Ignores self (matching local device id)
- * - Removes peers after 10s of silence
+ * Automatic LAN discovery implementing the exact localdrop v1 wire format:
+ * - UDP port 45454
+ * - Every 2s, sends JSON to multicast 224.0.0.167 and each active interface's broadcast address:
+ *   {"app":"droplink","v":1,"id":"<uuid>","name":"<device name>","type":"mobile","port":45455}
+ * - Ignores own id, takes peer IP strictly from the UDP packet source address
+ * - Replies directly (unicast) with the same JSON plus "reply":true
+ * - Never answers a packet that already has "reply":true
+ * - Shows devices instantly; removes non-sticky peers after 6s of silence
  * - Holds WifiManager.MulticastLock while active
  */
 class LocalDropDiscovery(
     private val context: Context,
     private val deviceId: String,
     @Volatile private var deviceName: String,
-    private val port: Int,
+    private val discoveryPort: Int = DISCOVERY_PORT,
+    private val httpPort: Int = HTTP_PORT,
     private val onPeerDiscovered: (Map<String, Any?>) -> Unit,
     private val onPeerLost: (Map<String, Any?>) -> Unit
 ) {
     companion object {
+        const val APP_ID = "droplink"
         const val MULTICAST_GROUP = "224.0.0.167"
-        const val ANNOUNCE_INTERVAL_MS = 3_000L
-        const val PEER_TIMEOUT_MS = 10_000L
-        const val SWEEP_INTERVAL_MS = 1_000L
+        const val DISCOVERY_PORT = 45454
+        const val HTTP_PORT = 45455
+        const val ANNOUNCE_INTERVAL_MS = 2_000L
+        const val PEER_TIMEOUT_MS = 6_000L
+        const val SWEEP_INTERVAL_MS = 500L
         const val MAX_PACKET_BYTES = 2_048
         const val PROTOCOL_VERSION = 1
+
+        fun mapWireTypeToUi(wireType: String): String = when (wireType.lowercase()) {
+            "pc", "desktop" -> "desktop"
+            "laptop" -> "laptop"
+            "tablet" -> "tablet"
+            else -> "phone"
+        }
     }
 
     private val running = AtomicBoolean(false)
     private val peers = ConcurrentHashMap<String, DiscoveredPeerEntry>()
-    private val allowedTypes = setOf("phone", "tablet", "desktop", "laptop")
+    private val allowedWireTypes = setOf("pc", "mobile")
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastSocket: MulticastSocket? = null
-    private var broadcastSendSocket: DatagramSocket? = null
+    private var sendSocket: DatagramSocket? = null
     private var scheduler: ScheduledExecutorService? = null
     private val listenerExecutor = Executors.newSingleThreadExecutor()
+    private val replyExecutor = Executors.newSingleThreadExecutor()
 
     fun updateDeviceName(name: String) {
-        deviceName = name.trim().take(48).ifEmpty { "LocalDrop Android" }
-        if (running.get()) {
-            announceNow()
+        val cleaned = name.trim().take(32)
+        if (cleaned.isNotEmpty()) {
+            deviceName = cleaned
+            if (running.get()) {
+                announceNow()
+            }
         }
     }
 
@@ -79,12 +95,12 @@ class LocalDropDiscovery(
             val mSocket = MulticastSocket(null).apply {
                 reuseAddress = true
                 soTimeout = 1_500
-                bind(InetSocketAddress(port))
+                bind(InetSocketAddress(discoveryPort))
             }
             joinAllActiveInterfaces(mSocket, group)
             multicastSocket = mSocket
 
-            broadcastSendSocket = DatagramSocket().apply {
+            sendSocket = DatagramSocket().apply {
                 reuseAddress = true
                 broadcast = true
             }
@@ -93,9 +109,9 @@ class LocalDropDiscovery(
 
             val exec = Executors.newSingleThreadScheduledExecutor()
             scheduler = exec
-            // Immediate announce on launch, then every 3s
-            exec.scheduleAtFixedRate({ safeAnnounce() }, 0L, ANNOUNCE_INTERVAL_MS, TimeUnit.MILLISECONDS)
-            // Sweep silent peers every 1s (drop after 10s of silence)
+            // Immediate announce on launch, then every 2s
+            exec.scheduleAtFixedRate({ safeBroadcast() }, 0L, ANNOUNCE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            // Sweep silent peers every 500ms (drop after 6s of silence)
             exec.scheduleAtFixedRate({ sweepSilentPeers() }, SWEEP_INTERVAL_MS, SWEEP_INTERVAL_MS, TimeUnit.MILLISECONDS)
             true
         } catch (_: Exception) {
@@ -115,11 +131,11 @@ class LocalDropDiscovery(
         }
         multicastSocket = null
         try {
-            broadcastSendSocket?.close()
+            sendSocket?.close()
         } catch (_: Exception) {
             // ignore close error
         }
-        broadcastSendSocket = null
+        sendSocket = null
         releaseMulticastLock()
         peers.clear()
     }
@@ -127,16 +143,57 @@ class LocalDropDiscovery(
     fun destroy() {
         stop()
         listenerExecutor.shutdownNow()
+        replyExecutor.shutdownNow()
     }
 
     fun announceNow() {
         if (!running.get()) return
-        listenerExecutor.execute { safeAnnounce() }
+        replyExecutor.execute { safeBroadcast() }
     }
+
+    /**
+     * Registers a peer learned via QR scan (GET /info) or incoming POST /hello.
+     * Marked sticky so it stays listed even on hotspots that block UDP multicast/broadcast.
+     */
+    fun registerDirectPeer(
+        id: String,
+        name: String,
+        wireType: String,
+        ip: String,
+        peerPort: Int,
+        version: Int = PROTOCOL_VERSION
+    ): Map<String, Any?>? {
+        if (id.isEmpty() || id == deviceId || !LocalDropSecurity.isValidLanIpv4(ip)) return null
+        val uiType = mapWireTypeToUi(wireType)
+        val entry = DiscoveredPeerEntry(
+            id = id,
+            name = name.trim().take(48).ifEmpty { "Device" },
+            type = uiType,
+            ip = ip,
+            port = peerPort.coerceIn(1024, 65535),
+            version = version,
+            sticky = true,
+            lastSeenMs = System.currentTimeMillis()
+        )
+        peers[id] = entry
+        val map = entryToMap(entry)
+        onPeerDiscovered(map)
+        return map
+    }
+
+    private fun entryToMap(entry: DiscoveredPeerEntry): Map<String, Any?> = mapOf(
+        "id" to entry.id,
+        "name" to entry.name,
+        "type" to entry.type,
+        "ip" to entry.ip,
+        "port" to entry.port,
+        "version" to entry.version,
+        "lastSeenMs" to entry.lastSeenMs.toDouble()
+    )
 
     private fun acquireMulticastLock() {
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-        val lock = multicastLock ?: wifiManager.createMulticastLock("LocalDrop:MulticastLock").apply {
+        val lock = multicastLock ?: wifiManager.createMulticastLock("localdrop:MulticastLock").apply {
             setReferenceCounted(false)
         }.also { multicastLock = it }
         if (!lock.isHeld) {
@@ -176,59 +233,99 @@ class LocalDropDiscovery(
     private fun joinAllActiveInterfaces(socket: MulticastSocket, group: InetAddress) {
         for (intf in activeIpv4Interfaces()) {
             try {
-                socket.joinGroup(InetSocketAddress(group, port), intf)
+                socket.joinGroup(InetSocketAddress(group, discoveryPort), intf)
             } catch (_: Exception) {
                 // interface may reject multicast (e.g. cellular or certain hotspots)
             }
         }
     }
 
-    private fun buildAnnouncementBytes(): ByteArray {
+    private fun buildAnnouncementBytes(isReply: Boolean): ByteArray {
         val json = JSONObject()
+            .put("app", APP_ID)
+            .put("v", PROTOCOL_VERSION)
             .put("id", deviceId)
             .put("name", deviceName)
-            .put("type", "phone")
-            .put("port", port)
-            .put("version", PROTOCOL_VERSION)
+            .put("type", "mobile")
+            .put("port", httpPort)
+        if (isReply) {
+            json.put("reply", true)
+        }
         return json.toString().toByteArray(Charsets.UTF_8)
     }
 
-    private fun safeAnnounce(replyTarget: InetAddress? = null) {
+    private fun safeReply(senderAddr: InetAddress) {
         if (!running.get()) return
-        val bytes = buildAnnouncementBytes()
+        val socket = sendSocket ?: return
+        val bytes = buildAnnouncementBytes(isReply = true)
+        runCatching {
+            socket.send(DatagramPacket(bytes, bytes.size, senderAddr, discoveryPort))
+        }
+    }
+
+    private fun safeBroadcast() {
+        if (!running.get()) return
+        val bytes = buildAnnouncementBytes(isReply = false)
         val mSocket = multicastSocket
-        val bSocket = broadcastSendSocket
+        val bSocket = sendSocket
         val group = runCatching { InetAddress.getByName(MULTICAST_GROUP) }.getOrNull() ?: return
+        val limitedBroadcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
 
         // Re-join any newly brought-up interfaces (e.g. hotspot toggled on)
         if (mSocket != null) {
             joinAllActiveInterfaces(mSocket, group)
         }
 
-        // Send immediate unicast reply to a newly heard peer when specified
-        if (replyTarget != null && bSocket != null) {
-            runCatching {
-                bSocket.send(DatagramPacket(bytes, bytes.size, replyTarget, port))
-            }
-        }
-
-        // Send multicast + subnet broadcast on every active IPv4 interface
+        val sentBroadcasts = HashSet<String>()
         for (intf in activeIpv4Interfaces()) {
             if (mSocket != null) {
                 runCatching {
                     mSocket.networkInterface = intf
-                    mSocket.send(DatagramPacket(bytes, bytes.size, group, port))
+                    mSocket.send(DatagramPacket(bytes, bytes.size, group, discoveryPort))
                 }
             }
             if (bSocket != null) {
                 for (ia in intf.interfaceAddresses) {
-                    val broadcast = ia.broadcast ?: continue
-                    runCatching {
-                        bSocket.send(DatagramPacket(bytes, bytes.size, broadcast, port))
+                    val addr = ia.address
+                    if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                    val broadcast = ia.broadcast ?: computeSubnetBroadcast(addr, ia.networkPrefixLength) ?: continue
+                    val key = broadcast.hostAddress ?: continue
+                    if (sentBroadcasts.add(key)) {
+                        runCatching {
+                            bSocket.send(DatagramPacket(bytes, bytes.size, broadcast, discoveryPort))
+                        }
                     }
                 }
             }
         }
+
+        // Also send limited broadcast as a hotspot fallback when interface broadcast is absent.
+        if (bSocket != null && limitedBroadcast != null && sentBroadcasts.isEmpty()) {
+            runCatching {
+                bSocket.send(DatagramPacket(bytes, bytes.size, limitedBroadcast, discoveryPort))
+            }
+        }
+    }
+
+    private fun computeSubnetBroadcast(addr: Inet4Address, prefixLength: Short): InetAddress? {
+        val prefix = prefixLength.toInt()
+        if (prefix !in 1..30) return null
+        return runCatching {
+            val ipBytes = addr.address
+            val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+            val ipInt = ((ipBytes[0].toInt() and 0xFF) shl 24) or
+                ((ipBytes[1].toInt() and 0xFF) shl 16) or
+                ((ipBytes[2].toInt() and 0xFF) shl 8) or
+                (ipBytes[3].toInt() and 0xFF)
+            val bcastInt = ipInt or mask.inv()
+            val out = byteArrayOf(
+                ((bcastInt ushr 24) and 0xFF).toByte(),
+                ((bcastInt ushr 16) and 0xFF).toByte(),
+                ((bcastInt ushr 8) and 0xFF).toByte(),
+                (bcastInt and 0xFF).toByte()
+            )
+            InetAddress.getByAddress(out)
+        }.getOrNull()
     }
 
     private fun listenLoop(socket: MulticastSocket) {
@@ -252,50 +349,39 @@ class LocalDropDiscovery(
         if (!LocalDropSecurity.isValidLanIpv4(senderIp)) return
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
 
+        val app = json.optString("app", "")
+        val version = json.optInt("v", -1)
         val id = json.optString("id", "").trim()
         val name = json.optString("name", "").trim()
-        val type = json.optString("type", "").trim().lowercase()
+        val wireType = json.optString("type", "").trim().lowercase()
         val peerPort = json.optInt("port", -1)
-        val version = json.optInt("version", -1)
+        val isReply = json.optBoolean("reply", false)
 
+        if (app != APP_ID) return
+        if (version != PROTOCOL_VERSION) return
         if (id.isEmpty() || id.length > 64) return
         if (id == deviceId) return // ignore self across all interfaces
         if (name.isEmpty() || name.length > 48) return
-        if (type !in allowedTypes) return
+        if (wireType !in allowedWireTypes) return
         if (peerPort !in 1024..65535) return
-        if (version != PROTOCOL_VERSION) return
 
-        val now = System.currentTimeMillis()
         val existing = peers[id]
         val entry = DiscoveredPeerEntry(
             id = id,
             name = name,
-            type = type,
-            ip = senderIp,
+            type = mapWireTypeToUi(wireType),
+            ip = senderIp, // always take IP from the packet source address
             port = peerPort,
             version = version,
-            lastSeenMs = now
+            sticky = existing?.sticky ?: false,
+            lastSeenMs = System.currentTimeMillis()
         )
         peers[id] = entry
+        onPeerDiscovered(entryToMap(entry))
 
-        val isNew = existing == null || existing.ip != senderIp || existing.name != name
-        onPeerDiscovered(
-            mapOf(
-                "id" to entry.id,
-                "name" to entry.name,
-                "type" to entry.type,
-                "ip" to entry.ip,
-                "port" to entry.port,
-                "version" to entry.version,
-                "lastSeenMs" to entry.lastSeenMs.toDouble()
-            )
-        )
-
-        // Reply immediately when a new peer appears so both sides converge quickly
-        if (existing == null) {
-            safeAnnounce(replyTarget = senderAddr)
-        } else if (isNew) {
-            safeAnnounce(replyTarget = senderAddr)
+        // Reply directly with "reply":true; never answer a reply.
+        if (!isReply) {
+            replyExecutor.execute { safeReply(senderAddr) }
         }
     }
 
@@ -304,7 +390,7 @@ class LocalDropDiscovery(
         val iterator = peers.entries.iterator()
         while (iterator.hasNext()) {
             val (id, entry) = iterator.next()
-            if (now - entry.lastSeenMs > PEER_TIMEOUT_MS) {
+            if (!entry.sticky && now - entry.lastSeenMs > PEER_TIMEOUT_MS) {
                 iterator.remove()
                 onPeerLost(
                     mapOf(

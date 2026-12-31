@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Check, Folder, RotateCcw, X } from 'lucide-react-native';
 import { formatBytes, formatEta, formatSpeed, TransferRecord } from '../shared/protocol';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 import { SpeedWaveChart } from './SpeedWaveChart';
 
 interface Props {
@@ -12,6 +13,8 @@ interface Props {
 }
 
 export function TransferCard({ transfer, onCancel, onRetry }: Props) {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const isQueued = transfer.status === 'queued';
   const isActive = transfer.status === 'sending' || transfer.status === 'receiving';
   const isFailed = transfer.status === 'failed';
@@ -145,7 +148,7 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
               accessibilityLabel={`Retry ${rowTitle}`}
               style={styles.retryBtn}
             >
-              <RotateCcw size={16} color={colors.white} strokeWidth={1.5} />
+              <RotateCcw size={16} color={colors.onInk} strokeWidth={1.5} />
               <Text style={styles.retryLabel}>Retry</Text>
             </Pressable>
           )}
@@ -166,66 +169,67 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
-  card: {
-    flex: 1,
-    borderRadius: radius.card,
-    backgroundColor: colors.white,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.14)',
-  },
-  cardFailed: {
-    borderColor: 'rgba(168,56,45,0.45)',
-  },
-  flex1: { flex: 1 },
-  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 },
-  folderIconWrap: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  title: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
-  meta: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2 },
-  metaSub: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2, fontVariant: ['tabular-nums'] },
-  metaStrong: { fontFamily: fonts.medium, color: colors.ink },
-  metaError: { color: colors.error, fontFamily: fonts.medium },
-  pct: { fontFamily: fonts.light, fontSize: 20, color: colors.ink, fontVariant: ['tabular-nums'] },
-  pctUnit: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
-  errorBox: { marginTop: 10, borderRadius: radius.inner, backgroundColor: 'rgba(168,56,45,0.08)', padding: 10 },
-  errorText: { fontFamily: fonts.regular, fontSize: 12, color: colors.error },
-  progressTrack: { marginTop: 12, height: 6, borderRadius: radius.pill, backgroundColor: colors.bg, overflow: 'hidden' },
-  progressFill: { height: '100%', borderRadius: radius.pill },
-  statsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
-  statsText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
-  savedRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 },
-  savedText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
-  chartWrap: { marginTop: 12 },
-  actionsRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
-  retryBtn: {
-    flex: 1,
-    minHeight: TOUCH_TARGET_MIN,
-    borderRadius: radius.pill,
-    backgroundColor: colors.ink,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  retryLabel: { fontFamily: fonts.medium, fontSize: 14, color: colors.white },
-  cancelBtn: {
-    flex: 1,
-    minHeight: TOUCH_TARGET_MIN,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.25)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  cancelLabel: { fontFamily: fonts.regular, fontSize: 14, color: colors.ink },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    card: {
+      flex: 1,
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      padding: 16,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    cardFailed: {
+      borderColor: colors.errorBorder,
+    },
+    flex1: { flex: 1 },
+    headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 },
+    folderIconWrap: {
+      width: 40,
+      height: 40,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    title: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
+    meta: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2 },
+    metaSub: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2, fontVariant: ['tabular-nums'] },
+    metaStrong: { fontFamily: fonts.medium, color: colors.ink },
+    metaError: { color: colors.error, fontFamily: fonts.medium },
+    pct: { fontFamily: fonts.light, fontSize: 20, color: colors.ink, fontVariant: ['tabular-nums'] },
+    pctUnit: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+    errorBox: { marginTop: 10, borderRadius: radius.inner, backgroundColor: colors.errorBg, padding: 10 },
+    errorText: { fontFamily: fonts.regular, fontSize: 12, color: colors.error },
+    progressTrack: { marginTop: 12, height: 6, borderRadius: radius.pill, backgroundColor: colors.bg, overflow: 'hidden' },
+    progressFill: { height: '100%', borderRadius: radius.pill },
+    statsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
+    statsText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+    savedRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 },
+    savedText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+    chartWrap: { marginTop: 12 },
+    actionsRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
+    retryBtn: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+    },
+    retryLabel: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    cancelBtn: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      borderRadius: radius.pill,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+    },
+    cancelLabel: { fontFamily: fonts.regular, fontSize: 14, color: colors.ink },
+  });

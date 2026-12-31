@@ -1,14 +1,17 @@
 import { z } from 'zod';
 
 /**
- * LocalDrop Protocol v1 (source of truth for Stage 1 UI).
- * Drop-in replaceable by the desktop project's shared/ folder in Stage 2.
+ * localdrop local LAN protocol v1 (exact wire format, app="droplink").
+ * Keeps UI-level LocalDrop types and streaming helpers intact.
  */
+export const APP_ID = 'droplink' as const;
 export const PROTOCOL_VERSION = 1;
 export const MULTICAST_GROUP = '224.0.0.167';
-export const PROTOCOL_PORT = 53318;
-export const ANNOUNCE_INTERVAL_MS = 3000;
-export const PEER_TIMEOUT_MS = 10000;
+export const DISCOVERY_PORT = 45454;
+export const HTTP_PORT = 45455;
+export const PROTOCOL_PORT = HTTP_PORT;
+export const ANNOUNCE_INTERVAL_MS = 2000;
+export const PEER_TIMEOUT_MS = 6000;
 export const MAX_CONCURRENT_FILES = 3;
 export const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024;
 export const SMALL_FILE_CONCURRENCY_MIN = 3;
@@ -19,8 +22,38 @@ export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 export const PROGRESS_THROTTLE_HZ = 4;
 export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
 
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
 export const DeviceTypeSchema = z.enum(['phone', 'tablet', 'desktop', 'laptop']);
 export type DeviceType = z.infer<typeof DeviceTypeSchema>;
+
+export const LocalDropDeviceTypeSchema = z.enum(['pc', 'mobile']);
+export type LocalDropDeviceType = z.infer<typeof LocalDropDeviceTypeSchema>;
+
+export function toLocalDropWireType(type: DeviceType): LocalDropDeviceType {
+  return type === 'desktop' || type === 'laptop' ? 'pc' : 'mobile';
+}
+
+export function fromLocalDropWireType(type: string): DeviceType {
+  const lower = type.toLowerCase();
+  if (lower === 'pc' || lower === 'desktop') return 'desktop';
+  if (lower === 'laptop') return 'laptop';
+  if (lower === 'tablet') return 'tablet';
+  return 'phone';
+}
+
+/** Exact UDP discovery packet & GET /info / POST /hello payload. */
+export const LocalDropAnnouncementSchema = z.object({
+  app: z.literal(APP_ID),
+  v: z.literal(PROTOCOL_VERSION),
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
+  type: LocalDropDeviceTypeSchema,
+  port: z.number().int().min(1024).max(65535),
+  reply: z.boolean().optional(),
+});
+export type LocalDropAnnouncement = z.infer<typeof LocalDropAnnouncementSchema>;
 
 export const PeerAnnouncementSchema = z.object({
   id: z.string().min(1).max(64),
@@ -32,12 +65,7 @@ export const PeerAnnouncementSchema = z.object({
 export type PeerAnnouncement = z.infer<typeof PeerAnnouncementSchema>;
 
 export const DeviceInfoSchema = PeerAnnouncementSchema.extend({
-  ip: z
-    .string()
-    .regex(
-      /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/,
-      'Enter a valid IPv4 address'
-    ),
+  ip: z.string().regex(IPV4_REGEX, 'Enter a valid IPv4 address'),
   platform: z.string().min(1).max(32).optional(),
   online: z.boolean().default(true),
   trusted: z.boolean().default(false),
@@ -69,6 +97,27 @@ export const FolderDescriptorSchema = z.object({
 });
 export type FolderDescriptor = z.infer<typeof FolderDescriptorSchema>;
 
+/** Exact POST /request wire format with optional folder metadata preserved. */
+export const LocalDropRequestFileSchema = z.object({
+  fileId: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mimeType: z.string().min(1).max(128).optional(),
+  category: FileCategorySchema.optional(),
+  folderId: z.string().min(1).max(64).optional(),
+  relativePath: z.string().max(512).optional(),
+});
+
+export const LocalDropRequestSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
+  type: LocalDropDeviceTypeSchema.optional(),
+  port: z.number().int().min(1024).max(65535).optional(),
+  files: z.array(LocalDropRequestFileSchema).min(1).max(500),
+  folders: z.array(FolderDescriptorSchema).max(100).optional(),
+});
+export type LocalDropRequest = z.infer<typeof LocalDropRequestSchema>;
+
 export const TransferRequestSchema = z.object({
   sender: PeerAnnouncementSchema,
   files: z.array(FileDescriptorSchema).min(1).max(500),
@@ -79,9 +128,9 @@ export const TransferRequestSchema = z.object({
 export type TransferRequest = z.infer<typeof TransferRequestSchema>;
 
 export const TransferAcceptResponseSchema = z.object({
-  sessionId: z.string().min(8).max(128),
-  token: z.string().min(16).max(256),
-  accepted: z.boolean(),
+  sessionId: z.string().max(128).optional(),
+  token: z.string().min(1).max(256),
+  accepted: z.boolean().default(true),
   reason: z.string().max(240).optional(),
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
@@ -128,32 +177,73 @@ export const TransferRecordSchema = z.object({
 export type TransferRecord = z.infer<typeof TransferRecordSchema>;
 
 export const ManualIpInputSchema = z.object({
-  ip: z
-    .string()
-    .trim()
-    .regex(
-      /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/,
-      'Enter a valid local IPv4 address'
-    ),
-  port: z.number().int().min(1024).max(65535).default(PROTOCOL_PORT),
+  ip: z.string().trim().regex(IPV4_REGEX, 'Enter a valid local IPv4 address'),
+  port: z.number().int().min(1024).max(65535).default(HTTP_PORT),
 });
 
 export const DeviceNameSchema = z
   .string()
   .trim()
-  .min(2, 'Name must be at least 2 characters')
+  .min(1, 'Device name cannot be empty')
   .max(32, 'Name must be 32 characters or fewer')
-  .regex(/^[a-zA-Z0-9\s\-_'.]+$/, 'Use letters, numbers, spaces, or - _ \' .');
+  .refine((v) => !/[\u0000-\u001F\u007F]/.test(v), 'Remove invalid control characters');
 
+/** Exact QR payload: {"app":"droplink","ips":[...],"port":45455,"id":"...","name":"..."} */
 export const QrPayloadSchema = z.object({
-  v: z.literal(PROTOCOL_VERSION),
-  id: z.string().min(1),
-  name: z.string().min(1).max(48),
-  ip: z.string(),
+  app: z.literal(APP_ID),
+  ips: z.array(z.string().regex(IPV4_REGEX, 'Enter a valid local IPv4 address')).min(1),
   port: z.number().int().min(1024).max(65535),
-  type: DeviceTypeSchema,
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
 });
 export type QrPayload = z.infer<typeof QrPayloadSchema>;
+
+export function buildLocalDropAnnouncement(params: {
+  id: string;
+  name: string;
+  type: DeviceType | LocalDropDeviceType;
+  port?: number;
+  reply?: boolean;
+}): LocalDropAnnouncement {
+  const wireType: LocalDropDeviceType =
+    params.type === 'pc' || params.type === 'mobile'
+      ? params.type
+      : toLocalDropWireType(params.type);
+  const base: LocalDropAnnouncement = {
+    app: APP_ID,
+    v: PROTOCOL_VERSION,
+    id: params.id,
+    name: params.name,
+    type: wireType,
+    port: params.port ?? HTTP_PORT,
+  };
+  return params.reply ? { ...base, reply: true } : base;
+}
+
+export function buildLocalDropQrPayload(params: {
+  ips: string[];
+  port?: number;
+  id: string;
+  name: string;
+}): QrPayload {
+  return {
+    app: APP_ID,
+    ips: params.ips.filter((ip) => IPV4_REGEX.test(ip.trim())),
+    port: params.port ?? HTTP_PORT,
+    id: params.id,
+    name: params.name,
+  };
+}
+
+export function parseLocalDropQrPayload(raw: string): QrPayload | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const res = QrPayloadSchema.safeParse(parsed);
+    return res.success ? res.data : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Sanitise untrusted filenames before displaying or saving (no path traversal). */
 export function sanitizeFileName(raw: string): string {

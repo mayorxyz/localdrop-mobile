@@ -2,6 +2,7 @@ import {
   LocalDropNativeBridge,
   NativePeerInfo,
   NativePeerLostPayload,
+  NativeSaveLocation,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
 } from 'localdrop-native';
@@ -25,9 +26,10 @@ import {
 export interface TransportListeners {
   onIncomingRequest: (payload: NativeTransferRequestPayload) => void;
   onProgress: (payload: NativeTransferProgressPayload) => void;
-  onServerState: (running: boolean, localIp: string, port: number) => void;
+  onServerState: (running: boolean, localIp: string, localIps: string[], port: number) => void;
   onPeerDiscovered: (peer: DeviceInfo) => void;
   onPeerLost: (payload: NativePeerLostPayload) => void;
+  onSaveLocationChanged?: (location: NativeSaveLocation) => void;
 }
 
 export function subscribeToNativeEvents(listeners: TransportListeners): () => void {
@@ -59,7 +61,12 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
   });
 
   const subServer = LocalDropNativeBridge.addServerStateListener((state) => {
-    listeners.onServerState(state.running, state.localIp, state.port);
+    const ips = state.localIps && state.localIps.length > 0
+      ? state.localIps
+      : state.localIp && state.localIp !== '0.0.0.0'
+      ? [state.localIp]
+      : [];
+    listeners.onServerState(state.running, state.localIp, ips, state.port);
   });
 
   const subPeerFound = LocalDropNativeBridge.addPeerDiscoveredListener((raw: NativePeerInfo) => {
@@ -83,21 +90,33 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
     listeners.onPeerLost(payload);
   });
 
+  const subSaveLocation = LocalDropNativeBridge.addSaveLocationChangedListener((location) => {
+    listeners.onSaveLocationChanged?.(location);
+  });
+
   return () => {
     subIncoming.remove();
     subProgress.remove();
     subServer.remove();
     subPeerFound.remove();
     subPeerLost.remove();
+    subSaveLocation.remove();
   };
 }
 
 export async function getNativeIdentityAndStorage() {
-  const [deviceId, freeStorageBytes] = await Promise.all([
+  const [deviceId, deviceName, freeStorageBytes, localIps, saveLocation] = await Promise.all([
     LocalDropNativeBridge.getLocalDeviceId(),
+    LocalDropNativeBridge.getDeviceName().catch(() => ''),
     LocalDropNativeBridge.getFreeStorageBytes(),
+    LocalDropNativeBridge.getLocalIps().catch(() => [] as string[]),
+    LocalDropNativeBridge.getSaveLocation().catch(() => null),
   ]);
-  return { deviceId, freeStorageBytes };
+  return { deviceId, deviceName, freeStorageBytes, localIps, saveLocation };
+}
+
+export async function getNativeLocalIps(): Promise<string[]> {
+  return LocalDropNativeBridge.getLocalIps().catch(() => []);
 }
 
 export async function startLocalServer(port = PROTOCOL_PORT, deviceName: string) {
@@ -120,8 +139,20 @@ export async function announcePeerNow() {
   return LocalDropNativeBridge.announceNow();
 }
 
-export async function updateServerDeviceName(name: string) {
+export async function updateServerDeviceName(name: string): Promise<string> {
   return LocalDropNativeBridge.updateDeviceName(name);
+}
+
+export async function getNativeSaveLocation(): Promise<NativeSaveLocation> {
+  return LocalDropNativeBridge.getSaveLocation();
+}
+
+export async function setNativeCustomSaveFolder(treeUri: string): Promise<NativeSaveLocation> {
+  return LocalDropNativeBridge.setCustomSaveFolder(treeUri);
+}
+
+export async function resetNativeSaveFolder(): Promise<NativeSaveLocation> {
+  return LocalDropNativeBridge.resetSaveFolder();
 }
 
 export async function setNativeSaveFolder(folderId: string) {
@@ -137,7 +168,21 @@ export async function fetchPeerInfoByIp(ip: string, port = PROTOCOL_PORT): Promi
     ip: raw.ip,
     port: raw.port,
     version: raw.version ?? PROTOCOL_VERSION,
-    platform: 'Manual IP',
+    online: true,
+    trusted: false,
+    lastSeenMs: Date.now(),
+  });
+}
+
+export async function sendHelloToPeer(ip: string, port = PROTOCOL_PORT): Promise<DeviceInfo> {
+  const raw = await LocalDropNativeBridge.sendHello(ip.trim(), port);
+  return DeviceInfoSchema.parse({
+    id: raw.id,
+    name: raw.name,
+    type: raw.type,
+    ip: raw.ip,
+    port: raw.port,
+    version: raw.version ?? PROTOCOL_VERSION,
     online: true,
     trusted: false,
     lastSeenMs: Date.now(),
@@ -162,6 +207,7 @@ export async function requestTransferToPeer(params: {
     params.peer.port,
     params.sender,
     params.files.map((f) => ({
+      fileId: f.id,
       id: f.id,
       name: f.name,
       size: f.size,
@@ -182,7 +228,8 @@ export async function uploadFilesForSession(
   },
   accept: TransferAcceptResponse
 ): Promise<void> {
-  if (!accept.accepted || !accept.sessionId || !accept.token) return;
+  if (!accept.accepted || !accept.token) return;
+  const sessionId = accept.sessionId || accept.token.slice(0, 24);
 
   const { smallFiles, smallConcurrency, largeFiles } = buildTransferBatches(params.files);
 
@@ -193,7 +240,7 @@ export async function uploadFilesForSession(
     await LocalDropNativeBridge.uploadFile({
       ip: params.peer.ip,
       port: params.peer.port,
-      sessionId: accept.sessionId,
+      sessionId,
       token: accept.token,
       fileId: file.id,
       uriString: file.uri,
@@ -233,7 +280,7 @@ export async function sendFilesToPeer(params: {
   resumeOffsets?: Record<string, number>;
 }): Promise<TransferAcceptResponse> {
   const accept = await requestTransferToPeer(params);
-  if (accept.accepted && accept.sessionId && accept.token) {
+  if (accept.accepted && accept.token) {
     await uploadFilesForSession(params, accept);
   }
   return accept;

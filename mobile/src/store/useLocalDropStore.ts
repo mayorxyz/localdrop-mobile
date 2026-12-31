@@ -1,5 +1,7 @@
+import * as FileSystem from 'expo-file-system';
 import { create } from 'zustand';
 import {
+  NativeSaveLocation,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
 } from 'localdrop-native';
@@ -19,8 +21,13 @@ import {
   cancelNativeSession,
   fetchPeerInfoByIp,
   getNativeIdentityAndStorage,
+  getNativeLocalIps,
+  getNativeSaveLocation,
   requestTransferToPeer,
+  resetNativeSaveFolder,
   respondToIncomingRequest,
+  sendHelloToPeer,
+  setNativeCustomSaveFolder,
   setNativeSaveFolder,
   startLocalServer,
   startPeerDiscovery,
@@ -40,16 +47,48 @@ export type TimelineFilter =
   | 'documents'
   | 'other';
 
+export const DEFAULT_SAVE_LOCATION: NativeSaveLocation = {
+  mode: 'default',
+  label: 'Downloads / LocalDrop',
+  displayPath: 'Download/LocalDrop',
+  treeUri: null,
+  fellBack: false,
+  fallbackMessage: null,
+};
+
 export const SAVE_FOLDER_OPTIONS = [
   { id: 'downloads', label: 'Downloads / LocalDrop' },
-  { id: 'documents', label: 'Documents / LocalDrop' },
-  { id: 'movies', label: 'Movies / LocalDrop' },
-  { id: 'pictures', label: 'Pictures / LocalDrop' },
 ];
 
 function nowTimeLabel(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+const THEME_PREF_FILE = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}localdrop-theme.json`
+  : null;
+
+async function readSavedDarkMode(): Promise<boolean> {
+  if (!THEME_PREF_FILE) return false;
+  try {
+    const info = await FileSystem.getInfoAsync(THEME_PREF_FILE);
+    if (!info.exists) return false;
+    const raw = await FileSystem.readAsStringAsync(THEME_PREF_FILE);
+    const parsed = JSON.parse(raw) as { darkMode?: unknown };
+    return parsed.darkMode === true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeSavedDarkMode(darkMode: boolean): Promise<void> {
+  if (!THEME_PREF_FILE) return;
+  try {
+    await FileSystem.writeAsStringAsync(THEME_PREF_FILE, JSON.stringify({ darkMode }));
+  } catch {
+    // Ignore storage errors so the toggle still responds immediately in memory.
+  }
 }
 
 interface IncomingSheetState {
@@ -62,13 +101,17 @@ interface LocalDropStore {
   localDeviceId: string;
   localDeviceName: string;
   localIp: string;
+  localIps: string[];
   localPort: number;
   freeStorageBytes: number | null;
   serverRunning: boolean;
   discovering: boolean;
   saveFolderId: string;
+  saveLocation: NativeSaveLocation;
+  saveLocationNotice: string | null;
   autoAcceptTrusted: boolean;
   wifiOnly: boolean;
+  darkMode: boolean;
   filter: TimelineFilter;
   peers: DeviceInfo[];
   transfers: TransferRecord[];
@@ -76,15 +119,22 @@ interface LocalDropStore {
   selectedPeerId: string | null;
   incoming: IncomingSheetState | null;
   statusBanner: string | null;
+  statusBannerTone: 'info' | 'warning';
   fileProgressBySession: Record<string, Record<string, number>>;
   fileStatusBySession: Record<string, Record<string, NativeTransferProgressPayload['status']>>;
 
   initNative: () => Promise<() => void>;
   shutdownNative: () => Promise<void>;
   refreshDiscovery: () => Promise<void>;
+  refreshLocalIps: () => Promise<string[]>;
+  refreshSaveLocation: () => Promise<void>;
+  chooseCustomSaveFolder: () => Promise<{ ok: boolean; canceled?: boolean; error?: string }>;
+  resetSaveLocation: () => Promise<void>;
+  clearSaveLocationNotice: () => void;
   setFilter: (filter: TimelineFilter) => void;
-  setStatusBanner: (msg: string | null) => void;
+  setStatusBanner: (msg: string | null, tone?: 'info' | 'warning') => void;
   connectByManualIp: (ip: string, port?: number) => Promise<{ ok: boolean; error?: string }>;
+  connectByQrIps: (ips: string[], port?: number) => Promise<{ ok: boolean; error?: string }>;
   togglePeerTrusted: (peerId: string) => void;
   removeTrustedPeer: (peerId: string) => void;
   addSelectedFiles: (files: FileDescriptor[]) => void;
@@ -101,6 +151,7 @@ interface LocalDropStore {
   setSaveFolderId: (id: string) => Promise<void>;
   setAutoAcceptTrusted: (val: boolean) => void;
   setWifiOnly: (val: boolean) => void;
+  setDarkMode: (enabled: boolean) => void;
 }
 
 /**
@@ -111,13 +162,17 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   localDeviceId: '',
   localDeviceName: 'Android Phone',
   localIp: '',
+  localIps: [],
   localPort: PROTOCOL_PORT,
   freeStorageBytes: null,
   serverRunning: false,
   discovering: false,
   saveFolderId: 'downloads',
+  saveLocation: DEFAULT_SAVE_LOCATION,
+  saveLocationNotice: null,
   autoAcceptTrusted: false,
   wifiOnly: true,
+  darkMode: false,
   filter: 'all',
   peers: [],
   transfers: [],
@@ -125,13 +180,18 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   selectedPeerId: null,
   incoming: null,
   statusBanner: null,
+  statusBannerTone: 'info',
   fileProgressBySession: {},
   fileStatusBySession: {},
 
   initNative: async () => {
+    void readSavedDarkMode().then((enabled) => {
+      set({ darkMode: enabled });
+    });
+
     const unsubscribe = subscribeToNativeEvents({
-      onServerState: (running, localIp, port) => {
-        set({ serverRunning: running, localIp, localPort: port });
+      onServerState: (running, localIp, localIps, port) => {
+        set({ serverRunning: running, localIp, localIps, localPort: port });
       },
       onPeerDiscovered: (peer) => {
         // Ignore self safeguard even if native already filters
@@ -166,6 +226,15 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             payload,
           },
         });
+      },
+      onSaveLocationChanged: (location) => {
+        const notice =
+          location.fellBack && location.fallbackMessage ? location.fallbackMessage : null;
+        set((state) => ({
+          saveLocation: location,
+          saveLocationNotice: notice ?? (location.fellBack ? state.saveLocationNotice : null),
+          ...(notice ? { statusBanner: notice, statusBannerTone: 'warning' as const } : {}),
+        }));
       },
       onProgress: (event: NativeTransferProgressPayload) => {
         set((state) => {
@@ -261,23 +330,52 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     });
 
     try {
-      const { deviceId, freeStorageBytes } = await getNativeIdentityAndStorage();
-      set({ localDeviceId: deviceId, freeStorageBytes });
+      const { deviceId, deviceName, freeStorageBytes, localIps, saveLocation } =
+        await getNativeIdentityAndStorage();
+      const activeName =
+        deviceName && deviceName.trim().length > 0 ? deviceName.trim().slice(0, 32) : get().localDeviceName;
+      const nextSaveLocation = saveLocation ?? DEFAULT_SAVE_LOCATION;
+      const fallbackMsg =
+        nextSaveLocation.fellBack && nextSaveLocation.fallbackMessage
+          ? nextSaveLocation.fallbackMessage
+          : null;
+      set({
+        localDeviceId: deviceId,
+        localDeviceName: activeName,
+        freeStorageBytes,
+        localIps,
+        localIp: localIps[0] ?? '',
+        saveLocation: nextSaveLocation,
+        ...(fallbackMsg
+          ? {
+              saveLocationNotice: fallbackMsg,
+              statusBanner: fallbackMsg,
+              statusBannerTone: 'warning' as const,
+            }
+          : {}),
+      });
 
-      const state = await startLocalServer(get().localPort, get().localDeviceName);
+      const state = await startLocalServer(get().localPort, activeName);
+      const nextIps = state.localIps && state.localIps.length > 0
+        ? state.localIps
+        : state.localIp && state.localIp !== '0.0.0.0'
+        ? [state.localIp]
+        : localIps;
       set({
         serverRunning: state.running,
         localIp: state.localIp,
+        localIps: nextIps,
         localPort: state.port,
       });
 
-      const discOk = await startPeerDiscovery(get().localPort, get().localDeviceName);
+      const discOk = await startPeerDiscovery(get().localPort, activeName);
       set({ discovering: discOk });
     } catch (e) {
       set({
         serverRunning: false,
         discovering: false,
         statusBanner: e instanceof Error ? e.message : 'Failed to start local services',
+        statusBannerTone: 'warning',
       });
     }
 
@@ -291,11 +389,87 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   },
 
   refreshDiscovery: async () => {
+    const ips = await getNativeLocalIps();
+    if (ips.length > 0) {
+      set({ localIps: ips, localIp: ips[0] });
+    }
     await announcePeerNow();
   },
 
+  refreshLocalIps: async () => {
+    const ips = await getNativeLocalIps();
+    if (ips.length > 0) {
+      set({ localIps: ips, localIp: ips[0] });
+      return ips;
+    }
+    const fallback = get().localIp;
+    return fallback && fallback !== '0.0.0.0' ? [fallback] : [];
+  },
+
+  refreshSaveLocation: async () => {
+    try {
+      const location = await getNativeSaveLocation();
+      const notice =
+        location.fellBack && location.fallbackMessage ? location.fallbackMessage : null;
+      set((state) => ({
+        saveLocation: location,
+        saveLocationNotice: notice ?? state.saveLocationNotice,
+        ...(notice ? { statusBanner: notice, statusBannerTone: 'warning' as const } : {}),
+      }));
+    } catch {
+      // Keep current state if native bridge is temporarily unavailable.
+    }
+  },
+
+  chooseCustomSaveFolder: async () => {
+    try {
+      const permission =
+        await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+      if (!permission.granted || !permission.directoryUri) {
+        return { ok: false, canceled: true };
+      }
+      const location = await setNativeCustomSaveFolder(permission.directoryUri);
+      set({
+        saveLocation: location,
+        saveLocationNotice: null,
+        statusBanner: `Saving to ${location.label}`,
+        statusBannerTone: 'info',
+      });
+      return { ok: true };
+    } catch (e) {
+      const message =
+        e instanceof Error ? e.message : 'Could not use that folder. Using Downloads/LocalDrop.';
+      set({
+        saveLocationNotice: message,
+        statusBanner: message,
+        statusBannerTone: 'warning',
+      });
+      return { ok: false, error: message };
+    }
+  },
+
+  resetSaveLocation: async () => {
+    try {
+      const location = await resetNativeSaveFolder();
+      set({
+        saveLocation: location,
+        saveFolderId: 'downloads',
+        saveLocationNotice: null,
+        statusBanner: 'Saving to Downloads / LocalDrop',
+        statusBannerTone: 'info',
+      });
+    } catch (e) {
+      set({
+        statusBanner: e instanceof Error ? e.message : 'Could not reset save folder',
+        statusBannerTone: 'warning',
+      });
+    }
+  },
+
+  clearSaveLocationNotice: () => set({ saveLocationNotice: null }),
+
   setFilter: (filter) => set({ filter }),
-  setStatusBanner: (msg) => set({ statusBanner: msg }),
+  setStatusBanner: (msg, tone = 'info') => set({ statusBanner: msg, statusBannerTone: tone }),
 
   connectByManualIp: async (ip, port = PROTOCOL_PORT) => {
     const parsed = ManualIpInputSchema.safeParse({ ip, port });
@@ -304,6 +478,8 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     }
     try {
       const peer = await fetchPeerInfoByIp(parsed.data.ip, parsed.data.port);
+      // Announce ourselves directly via POST /hello so both sides list each other.
+      await sendHelloToPeer(parsed.data.ip, parsed.data.port).catch(() => undefined);
       set((state) => {
         const filtered = state.peers.filter((p) => p.id !== peer.id && p.ip !== peer.ip);
         return {
@@ -316,9 +492,33 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     } catch (e) {
       return {
         ok: false,
-        error: e instanceof Error ? e.message : 'Could not reach device on port 53318',
+        error: e instanceof Error ? e.message : `Could not reach device on port ${PROTOCOL_PORT}`,
       };
     }
+  },
+
+  connectByQrIps: async (ips, port = PROTOCOL_PORT) => {
+    let lastError = `Could not reach device on port ${port}`;
+    for (const candidateIp of ips) {
+      const parsed = ManualIpInputSchema.safeParse({ ip: candidateIp, port });
+      if (!parsed.success) continue;
+      try {
+        const peer = await fetchPeerInfoByIp(parsed.data.ip, parsed.data.port);
+        await sendHelloToPeer(parsed.data.ip, parsed.data.port).catch(() => undefined);
+        set((state) => {
+          const filtered = state.peers.filter((p) => p.id !== peer.id && p.ip !== peer.ip);
+          return {
+            peers: [peer, ...filtered],
+            selectedPeerId: peer.id,
+            statusBanner: `Connected to ${peer.name}`,
+          };
+        });
+        return { ok: true };
+      } catch (e) {
+        lastError = e instanceof Error ? e.message : lastError;
+      }
+    }
+    return { ok: false, error: lastError };
   },
 
   togglePeerTrusted: (peerId) => {
@@ -433,16 +633,17 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         return { ok: false, error: response.reason ?? 'Transfer declined' };
       }
 
+      const resolvedSessionId = response.sessionId || response.token.slice(0, 24);
       const current = get().transfers.find((t) => t.id === placeholderSession);
       if (!current || current.status === 'cancelled') {
-        await cancelNativeSession(peer, response.sessionId, response.token).catch(() => undefined);
+        await cancelNativeSession(peer, resolvedSessionId, response.token).catch(() => undefined);
         return { ok: false, error: 'Transfer cancelled' };
       }
 
       set((state) => ({
         transfers: state.transfers.map((t) =>
           t.id === placeholderSession
-            ? { ...t, sessionId: response.sessionId, token: response.token, status: 'sending' }
+            ? { ...t, sessionId: resolvedSessionId, token: response.token, status: 'sending' }
             : t
         ),
       }));
@@ -608,12 +809,13 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         }));
         return;
       }
+      const resolvedSessionId = response.sessionId || response.token.slice(0, 24);
       set((state) => ({
         transfers: state.transfers.map((t) =>
           t.id === transferId
             ? {
                 ...t,
-                sessionId: response.sessionId,
+                sessionId: resolvedSessionId,
                 token: response.token,
                 status: 'sending',
                 transferredBytes: 0,
@@ -659,16 +861,35 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     if (!parsed.success) {
       return { ok: false, error: parsed.error.issues[0]?.message ?? 'Invalid device name' };
     }
-    set({ localDeviceName: parsed.data, statusBanner: 'Device name updated' });
-    await updateServerDeviceName(parsed.data);
-    return { ok: true };
+    try {
+      const saved = (await updateServerDeviceName(parsed.data)) || parsed.data;
+      set({
+        localDeviceName: saved,
+        statusBanner: 'Device name updated',
+        statusBannerTone: 'info',
+      });
+      return { ok: true };
+    } catch (e) {
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : 'Could not update device name',
+      };
+    }
   },
 
   setSaveFolderId: async (id) => {
-    set({ saveFolderId: id, statusBanner: 'Save folder updated' });
+    set({
+      saveFolderId: id,
+      statusBanner: 'Save location updated',
+      statusBannerTone: 'info',
+    });
     await setNativeSaveFolder(id);
   },
 
   setAutoAcceptTrusted: (val) => set({ autoAcceptTrusted: val }),
   setWifiOnly: (val) => set({ wifiOnly: val }),
+  setDarkMode: (enabled) => {
+    set({ darkMode: enabled });
+    void writeSavedDarkMode(enabled);
+  },
 }));

@@ -10,10 +10,19 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * HTTP client implementing exact localdrop v1 transfer & QR fallback endpoints:
+ * - GET  /info                       -> parses discovery JSON
+ * - POST /hello                      -> sends own discovery JSON so both sides list each other
+ * - POST /request                    -> {id, name, files:[{fileId, name, size}]} -> {token} or 403
+ * - POST /upload?token=&fileId=      -> raw streamed file body (no whole-file buffering)
+ * - POST /cancel?token=              -> cancels remote session
+ */
 class LocalDropHttpClient(
     private val context: Context,
     private val wifiLock: LocalDropWifiLock,
@@ -22,8 +31,6 @@ class LocalDropHttpClient(
     private val cancelledSessions = ConcurrentHashMap<String, AtomicBoolean>()
 
     init {
-        // Allow HttpURLConnection's built-in keep-alive pool to hold up to 6 parallel
-        // small-file streams plus control requests without churning TCP handshakes.
         try {
             System.setProperty("http.keepAlive", "true")
             System.setProperty("http.maxConnections", "8")
@@ -32,23 +39,46 @@ class LocalDropHttpClient(
         }
     }
 
-    fun getLocalWifiIp(): String {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "0.0.0.0"
+    /**
+     * Enumerates all active non-loopback site-local IPv4 addresses (Wi-Fi + hotspot/tethering).
+     * Prioritizes Wi-Fi and hotspot interfaces ahead of generic/cellular interfaces.
+     */
+    fun getLocalWifiIps(): List<String> {
+        val preferred = mutableListOf<String>()
+        val others = mutableListOf<String>()
+        val seen = HashSet<String>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (intf in interfaces) {
                 if (!intf.isUp || intf.isLoopback) continue
+                val ifaceName = intf.name.lowercase()
+                val isCellular = ifaceName.startsWith("rmnet") || ifaceName.startsWith("ccmni") || ifaceName.startsWith("pdp")
+                val isWifiOrHotspot = ifaceName.startsWith("wlan") ||
+                    ifaceName.startsWith("ap") ||
+                    ifaceName.startsWith("swlan") ||
+                    ifaceName.startsWith("softap") ||
+                    ifaceName.startsWith("rndis") ||
+                    ifaceName.startsWith("eth") ||
+                    ifaceName.startsWith("usb")
                 for (addr in intf.inetAddresses) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        val ip = addr.hostAddress
-                        if (!ip.isNullOrBlank()) return ip
+                        val ip = addr.hostAddress ?: continue
+                        if (!seen.add(ip)) continue
+                        if (isWifiOrHotspot) {
+                            preferred.add(ip)
+                        } else if (!isCellular) {
+                            others.add(ip)
+                        }
                     }
                 }
             }
-            "0.0.0.0"
         } catch (_: Exception) {
-            "0.0.0.0"
+            // Return whatever we collected
         }
+        return preferred + others
     }
+
+    fun getLocalWifiIp(): String = getLocalWifiIps().firstOrNull() ?: "0.0.0.0"
 
     fun fetchPeerInfo(ip: String, port: Int): Map<String, Any?> {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Enter a valid local IPv4 address" }
@@ -69,13 +99,73 @@ class LocalDropHttpClient(
                 throw IllegalStateException("Peer responded with HTTP $code")
             }
             val json = JSONObject(text)
+            val app = json.optString("app", "")
+            if (app.isNotEmpty() && app != LocalDropDiscovery.APP_ID) {
+                throw IllegalStateException("Not a localdrop device")
+            }
+            val wireType = json.optString("type", "pc")
+            val version = if (json.has("v")) json.optInt("v", 1) else json.optInt("version", 1)
             mapOf(
                 "id" to json.optString("id", "peer-$ip"),
                 "name" to json.optString("name", "Device ${ip.substringAfterLast('.')}"),
-                "type" to json.optString("type", "desktop"),
+                "type" to LocalDropDiscovery.mapWireTypeToUi(wireType),
                 "ip" to ip,
                 "port" to json.optInt("port", safePort),
-                "version" to json.optInt("version", 1)
+                "version" to version
+            )
+        } catch (e: Exception) {
+            conn.disconnect()
+            throw e
+        }
+    }
+
+    fun sendHello(
+        ip: String,
+        port: Int,
+        localId: String,
+        localName: String,
+        localHttpPort: Int
+    ): Map<String, Any?> {
+        require(LocalDropSecurity.isValidLanIpv4(ip)) { "Enter a valid local IPv4 address" }
+        val safePort = port.coerceIn(1024, 65535)
+        val payload = JSONObject()
+            .put("app", LocalDropDiscovery.APP_ID)
+            .put("v", LocalDropDiscovery.PROTOCOL_VERSION)
+            .put("id", localId)
+            .put("name", localName)
+            .put("type", "mobile")
+            .put("port", localHttpPort)
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+
+        val url = URL("http://$ip:$safePort/hello")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            useCaches = false
+            setFixedLengthStreamingMode(bytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "keep-alive")
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        return try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            val text = readAndCloseBody(conn, code)
+            if (code !in 200..299) {
+                throw IllegalStateException("Hello failed with HTTP $code")
+            }
+            val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
+            val wireType = json.optString("type", "pc")
+            val version = if (json.has("v")) json.optInt("v", 1) else 1
+            mapOf(
+                "id" to json.optString("id", "peer-$ip"),
+                "name" to json.optString("name", "Device ${ip.substringAfterLast('.')}"),
+                "type" to LocalDropDiscovery.mapWireTypeToUi(wireType),
+                "ip" to ip,
+                "port" to json.optInt("port", safePort),
+                "version" to version
             )
         } catch (e: Exception) {
             conn.disconnect()
@@ -91,13 +181,33 @@ class LocalDropHttpClient(
     ): Map<String, Any?> {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Enter a valid local IPv4 address" }
         val safePort = port.coerceIn(1024, 65535)
+        val senderId = (sender["id"] as? String).orEmpty()
+        val senderName = (sender["name"] as? String).orEmpty()
+        val senderPort = (sender["port"] as? Number)?.toInt() ?: LocalDropDiscovery.HTTP_PORT
+
+        val filesJson = JSONArray()
+        for (f in files) {
+            val fileId = (f["fileId"] as? String) ?: (f["id"] as? String).orEmpty()
+            val item = JSONObject()
+                .put("fileId", fileId)
+                .put("name", f["name"])
+                .put("size", (f["size"] as? Number)?.toLong() ?: 0L)
+            (f["mimeType"] as? String)?.let { item.put("mimeType", it) }
+            (f["category"] as? String)?.let { item.put("category", it) }
+            (f["folderId"] as? String)?.let { item.put("folderId", it) }
+            (f["relativePath"] as? String)?.let { item.put("relativePath", it) }
+            filesJson.put(item)
+        }
+
         val payload = JSONObject()
-            .put("sender", JSONObject(sender))
-            .put("files", JSONArray(files.map { JSONObject(it) }))
-            .put("createdAt", System.currentTimeMillis().toString())
+            .put("id", senderId)
+            .put("name", senderName)
+            .put("type", "mobile")
+            .put("port", senderPort)
+            .put("files", filesJson)
         val bytes = payload.toString().toByteArray(Charsets.UTF_8)
 
-        val url = URL("http://$ip:$safePort/transfer/request")
+        val url = URL("http://$ip:$safePort/request")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -114,19 +224,21 @@ class LocalDropHttpClient(
             val code = conn.responseCode
             val text = readAndCloseBody(conn, code)
             val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
-            if (code !in 200..299 || !json.optBoolean("accepted", false)) {
+            val token = json.optString("token", "")
+            if (code !in 200..299 || token.isEmpty()) {
+                val reason = json.optString("error", "").ifEmpty {
+                    json.optString("reason", if (code == 403) "Transfer declined" else "Transfer declined (HTTP $code)")
+                }
                 return mapOf(
                     "accepted" to false,
                     "sessionId" to "",
                     "token" to "",
-                    "reason" to json.optString("reason", "Transfer declined (HTTP $code)")
+                    "reason" to reason
                 )
             }
-            val sessionId = json.optString("sessionId", "")
-            val token = json.optString("token", "")
-            if (sessionId.isNotEmpty()) {
-                cancelledSessions[sessionId] = AtomicBoolean(false)
-            }
+            val sessionId = json.optString("sessionId", "").ifEmpty { token.take(24) }
+            cancelledSessions[sessionId] = AtomicBoolean(false)
+            cancelledSessions[token] = AtomicBoolean(false)
             mapOf(
                 "accepted" to true,
                 "sessionId" to sessionId,
@@ -139,13 +251,14 @@ class LocalDropHttpClient(
     }
 
     /**
-     * Streams a local Android content:// or file:// URI straight into HTTP PUT with:
+     * Streams a local Android content:// or file:// URI straight into
+     * POST /upload?token=&fileId= with:
      * - Adaptive buffer (256 KB – 4 MB) and natural blocking TCP backpressure
-     * - HTTP/1.1 Keep-Alive connection reuse (no disconnect() on normal completion)
-     * - Raw uncompressed binary (Content-Encoding / Accept-Encoding: identity)
-     * - Single-pass inline SHA-256 hashing while streaming (never a second read pass)
-     * - Ref-counted Wi-Fi low-latency/high-perf lock held during transfer
-     * - Monotonic progress updates capped at 4 per second (never carrying file bytes to JS)
+     * - HTTP/1.1 Keep-Alive connection reuse
+     * - Raw uncompressed binary (identity)
+     * - Single-pass inline SHA-256 hashing while streaming
+     * - Ref-counted Wi-Fi lock held during transfer
+     * - Monotonic progress updates capped at 4 per second
      */
     fun uploadFile(
         ip: String,
@@ -159,11 +272,12 @@ class LocalDropHttpClient(
         startOffset: Long = 0L
     ): Boolean {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Invalid peer IP" }
-        require(LocalDropSecurity.isValidId(sessionId) && LocalDropSecurity.isValidId(fileId)) {
-            "Invalid session or file id"
+        require(token.isNotEmpty() && LocalDropSecurity.isValidId(fileId)) {
+            "Invalid token or file id"
         }
         val cancelFlag = cancelledSessions.getOrPut(sessionId) { AtomicBoolean(false) }
-        if (cancelFlag.get()) return false
+        val tokenCancel = cancelledSessions.getOrPut(token) { AtomicBoolean(false) }
+        if (cancelFlag.get() || tokenCancel.get()) return false
 
         val safePort = port.coerceIn(1024, 65535)
         val chunkLength = maxOf(0L, totalBytes - startOffset)
@@ -172,23 +286,21 @@ class LocalDropHttpClient(
         val stream: InputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Could not open selected file")
 
-        val url = URL("http://$ip:$safePort/transfer/$sessionId/$fileId")
+        val encToken = URLEncoder.encode(token, "UTF-8")
+        val encFileId = URLEncoder.encode(fileId, "UTF-8")
+        val url = URL("http://$ip:$safePort/upload?token=$encToken&fileId=$encFileId")
         val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
+            requestMethod = "POST"
             doOutput = true
             useCaches = false
             connectTimeout = 10_000
             readTimeout = 30_000
-            // Fixed-length streaming avoids buffering the whole body in heap memory.
+            // Fixed-length streaming avoids buffering the whole file in heap memory.
             setFixedLengthStreamingMode(chunkLength)
-            setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Content-Type", "application/octet-stream")
             setRequestProperty("Content-Encoding", "identity")
             setRequestProperty("Accept-Encoding", "identity")
             setRequestProperty("Connection", "keep-alive")
-            if (totalBytes > 0L) {
-                setRequestProperty("Content-Range", "bytes $startOffset-${totalBytes - 1}/$totalBytes")
-            }
         }
 
         val buffer = ByteArray(bufferSize)
@@ -212,7 +324,7 @@ class LocalDropHttpClient(
                 BufferedOutputStream(conn.outputStream, bufferSize).use { out ->
                     var remaining = chunkLength
                     while (remaining > 0L) {
-                        if (cancelFlag.get()) {
+                        if (cancelFlag.get() || tokenCancel.get()) {
                             conn.disconnect()
                             emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, totalBytes, 0.0, null, "Cancelled", null)
                             return false
@@ -220,15 +332,12 @@ class LocalDropHttpClient(
                         val toRead = minOf(remaining, buffer.size.toLong()).toInt()
                         val n = input.read(buffer, 0, toRead)
                         if (n <= 0) break
-                        // Single-pass SHA-256 update on the same buffer before writing out.
                         digest?.update(buffer, 0, n)
-                        // Blocking write naturally applies TCP socket backpressure.
                         out.write(buffer, 0, n)
                         remaining -= n
                         sentBytes += n
 
                         val nowNanos = System.nanoTime()
-                        // Strict monotonic throttle: at most 4 progress updates per second.
                         if (nowNanos - lastEmitNanos >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS) {
                             lastEmitNanos = nowNanos
                             val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
@@ -241,7 +350,6 @@ class LocalDropHttpClient(
                 }
 
                 val code = conn.responseCode
-                // Fully consume and close the response stream so the socket returns to keep-alive pool.
                 readAndCloseBody(conn, code)
 
                 val sha256Hex = digest?.digest()?.let { LocalDropSecurity.bytesToHex(it) }
@@ -255,7 +363,11 @@ class LocalDropHttpClient(
             }
         } catch (e: Exception) {
             conn.disconnect()
-            emitProgress(sessionId, fileId, fileName, "failed", sentBytes, totalBytes, 0.0, null, e.message ?: "Network error", null)
+            if (cancelFlag.get() || tokenCancel.get()) {
+                emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, totalBytes, 0.0, null, "Cancelled", null)
+            } else {
+                emitProgress(sessionId, fileId, fileName, "failed", sentBytes, totalBytes, 0.0, null, e.message ?: "Network error", null)
+            }
             false
         } finally {
             wifiLock.release()
@@ -264,18 +376,20 @@ class LocalDropHttpClient(
 
     fun cancelSession(ip: String, port: Int, sessionId: String, token: String) {
         cancelledSessions[sessionId]?.set(true)
-        if (!LocalDropSecurity.isValidLanIpv4(ip) || !LocalDropSecurity.isValidId(sessionId)) return
+        if (token.isNotEmpty()) cancelledSessions[token]?.set(true)
+        if (!LocalDropSecurity.isValidLanIpv4(ip) || token.isEmpty()) {
+            cancelledSessions.remove(sessionId)
+            return
+        }
         val safePort = port.coerceIn(1024, 65535)
-        val url = URL("http://$ip:$safePort/transfer/$sessionId/cancel")
+        val encToken = URLEncoder.encode(token, "UTF-8")
+        val url = URL("http://$ip:$safePort/cancel?token=$encToken")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 5_000
             readTimeout = 5_000
             setRequestProperty("Connection", "keep-alive")
             setRequestProperty("Accept-Encoding", "identity")
-            if (token.isNotEmpty()) {
-                setRequestProperty("Authorization", "Bearer $token")
-            }
         }
         try {
             val code = conn.responseCode
@@ -284,6 +398,7 @@ class LocalDropHttpClient(
             conn.disconnect()
         } finally {
             cancelledSessions.remove(sessionId)
+            cancelledSessions.remove(token)
         }
     }
 

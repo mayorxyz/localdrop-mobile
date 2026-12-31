@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
@@ -7,10 +7,13 @@ import { DeviceIcon } from '../../src/components/DeviceIcon';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
 import { classifyFileCategory, formatBytes, sanitizeFileName } from '../../src/shared/protocol';
 import { useLocalDropStore } from '../../src/store/useLocalDropStore';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
+import { fonts, radius, ThemeColors } from '../../src/theme/tokens';
+import { useTheme } from '../../src/theme/useTheme';
 
 export default function SendScreen() {
   const router = useRouter();
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const {
     peers,
     selectedFiles,
@@ -124,7 +127,7 @@ export default function SendScreen() {
                     <Text style={styles.peerIp}>{peer.ip}</Text>
                   </View>
                   <View style={[styles.radio, active && styles.radioActive]}>
-                    {active && <Check size={14} color={colors.white} strokeWidth={2} />}
+                    {active && <Check size={14} color={colors.onInk} strokeWidth={2} />}
                   </View>
                 </Pressable>
               );
@@ -139,7 +142,7 @@ export default function SendScreen() {
           disabled={sending}
           style={[styles.sendBtn, sending && styles.sendBtnDisabled]}
         >
-          <ArrowUp size={20} color={colors.ink} strokeWidth={1.75} />
+          <ArrowUp size={20} color={colors.onAccent} strokeWidth={1.75} />
           <Text style={styles.sendText}>
             {sending
               ? 'Waiting for recipient…'
@@ -153,74 +156,75 @@ export default function SendScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg },
-  scroll: { padding: 16, gap: 14, paddingBottom: 28 },
-  pickBtn: {
-    minHeight: 56,
-    borderRadius: radius.card,
-    backgroundColor: colors.white,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.16)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  pickText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
-  queueCard: {
-    borderRadius: radius.card,
-    backgroundColor: colors.surface,
-    padding: 14,
-    gap: 8,
-  },
-  queueTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
-  fileRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.white,
-    borderRadius: radius.inner,
-    paddingLeft: 14,
-    paddingRight: 4,
-    paddingVertical: 6,
-  },
-  flex1: { flex: 1 },
-  fileName: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
-  fileSize: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, fontVariant: ['tabular-nums'] },
-  removeBtn: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
-  sectionTitle: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink, marginTop: 4 },
-  noPeersCard: { borderRadius: radius.card, backgroundColor: colors.surface, padding: 18 },
-  noPeersText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center' },
-  peersList: { gap: 8 },
-  peerRow: {
-    minHeight: 64,
-    borderRadius: radius.card,
-    backgroundColor: colors.white,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.12)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    gap: 12,
-  },
-  peerRowActive: { borderColor: colors.ink },
-  peerName: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
-  peerIp: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
-  radio: { width: 24, height: 24, borderRadius: radius.pill, borderWidth: 1, borderColor: 'rgba(58,58,54,0.3)', alignItems: 'center', justifyContent: 'center' },
-  radioActive: { backgroundColor: colors.ink, borderColor: colors.ink },
-  errorText: { fontFamily: fonts.medium, fontSize: 13, color: colors.error },
-  sendBtn: {
-    marginTop: 4,
-    minHeight: 54,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-    borderWidth: 1,
-    borderColor: colors.line,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  sendBtnDisabled: { opacity: 0.65 },
-  sendText: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    root: { flex: 1, backgroundColor: colors.bg },
+    scroll: { padding: 16, gap: 14, paddingBottom: 28 },
+    pickBtn: {
+      minHeight: 56,
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+    },
+    pickText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+    queueCard: {
+      borderRadius: radius.card,
+      backgroundColor: colors.surface,
+      padding: 14,
+      gap: 8,
+    },
+    queueTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
+    fileRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: colors.white,
+      borderRadius: radius.inner,
+      paddingLeft: 14,
+      paddingRight: 4,
+      paddingVertical: 6,
+    },
+    flex1: { flex: 1 },
+    fileName: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+    fileSize: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, fontVariant: ['tabular-nums'] },
+    removeBtn: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+    sectionTitle: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink, marginTop: 4 },
+    noPeersCard: { borderRadius: radius.card, backgroundColor: colors.surface, padding: 18 },
+    noPeersText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center' },
+    peersList: { gap: 8 },
+    peerRow: {
+      minHeight: 64,
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 14,
+      gap: 12,
+    },
+    peerRowActive: { borderColor: colors.ink },
+    peerName: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+    peerIp: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+    radio: { width: 24, height: 24, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.borderStrong, alignItems: 'center', justifyContent: 'center' },
+    radioActive: { backgroundColor: colors.ink, borderColor: colors.ink },
+    errorText: { fontFamily: fonts.medium, fontSize: 13, color: colors.error },
+    sendBtn: {
+      marginTop: 4,
+      minHeight: 54,
+      borderRadius: radius.pill,
+      backgroundColor: colors.accent,
+      borderWidth: 1,
+      borderColor: colors.line,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+    },
+    sendBtnDisabled: { opacity: 0.65 },
+    sendText: { fontFamily: fonts.medium, fontSize: 16, color: colors.onAccent },
+  });

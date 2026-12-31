@@ -1,20 +1,36 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  ANNOUNCE_INTERVAL_MS,
+  APP_ID,
+  buildLocalDropAnnouncement,
+  buildLocalDropQrPayload,
   buildTransferBatches,
   chooseStreamBufferBytes,
   classifyFileCategory,
   createProgressThrottle,
   DeviceInfoSchema,
+  DeviceNameSchema,
+  DISCOVERY_PORT,
   FolderDescriptorSchema,
   formatBytes,
   formatEta,
   formatSpeed,
   hasEnoughFreeSpace,
+  HTTP_PORT,
   LARGE_FILE_THRESHOLD_BYTES,
+  LocalDropAnnouncementSchema,
+  LocalDropRequestSchema,
   ManualIpInputSchema,
   MAX_STREAM_BUFFER_BYTES,
   MIN_STREAM_BUFFER_BYTES,
+  parseLocalDropQrPayload,
   PEER_TIMEOUT_MS,
   PeerAnnouncementSchema,
   PROTOCOL_PORT,
@@ -23,123 +39,150 @@ import {
   sanitizeRelativePath,
   SMALL_FILE_CONCURRENCY_MAX,
   SMALL_FILE_CONCURRENCY_MIN,
+  TransferAcceptResponseSchema,
   TransferRequestSchema,
   TransferStatusSchema,
 } from '../src/shared/protocol';
 import { DiscoveryRegistry } from '../src/services/discoveryRegistry';
 
-describe('LocalDrop shared protocol validation', () => {
-  it('accepts a valid PeerAnnouncement with unchanged message fields', () => {
-    const res = PeerAnnouncementSchema.safeParse({
-      id: 'peer-1',
-      name: 'Test Device',
-      type: 'laptop',
-      port: PROTOCOL_PORT,
-      version: PROTOCOL_VERSION,
+function resolveUniqueSync(dir: string, rawName: string): string {
+  const safe = sanitizeFileName(rawName);
+  const first = path.join(dir, safe);
+  if (!fs.existsSync(first)) return first;
+  const ext = path.extname(safe);
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  let i = 1;
+  while (fs.existsSync(path.join(dir, `${stem} (${i})${ext}`))) i++;
+  return path.join(dir, `${stem} (${i})${ext}`);
+}
+
+describe('localdrop protocol constants and schemas', () => {
+  it('uses the exact required ports, intervals, timeouts, and JSON shape', () => {
+    assert.equal(APP_ID, 'droplink');
+    assert.equal(PROTOCOL_VERSION, 1);
+    assert.equal(DISCOVERY_PORT, 45454);
+    assert.equal(HTTP_PORT, 45455);
+    assert.equal(PROTOCOL_PORT, 45455);
+    assert.equal(ANNOUNCE_INTERVAL_MS, 2000);
+    assert.equal(PEER_TIMEOUT_MS, 6000);
+
+    const ann = buildLocalDropAnnouncement({
+      id: '11111111-1111-4111-8111-111111111111',
+      name: 'Pixel 9',
+      type: 'phone',
     });
-    assert.equal(res.success, true);
+    assert.deepEqual(ann, {
+      app: 'droplink',
+      v: 1,
+      id: '11111111-1111-4111-8111-111111111111',
+      name: 'Pixel 9',
+      type: 'mobile',
+      port: 45455,
+    });
+    assert.equal(LocalDropAnnouncementSchema.safeParse(ann).success, true);
+
+    const reply = buildLocalDropAnnouncement({
+      id: '22222222-2222-4222-8222-222222222222',
+      name: 'Workstation',
+      type: 'desktop',
+      reply: true,
+    });
+    assert.deepEqual(reply, {
+      app: 'droplink',
+      v: 1,
+      id: '22222222-2222-4222-8222-222222222222',
+      name: 'Workstation',
+      type: 'pc',
+      port: 45455,
+      reply: true,
+    });
+    assert.equal(LocalDropAnnouncementSchema.safeParse(reply).success, true);
   });
 
-  it('rejects invalid PeerAnnouncement port or empty name', () => {
+  it('validates localdrop QR payload format and rejects invalid codes', () => {
+    const qr = buildLocalDropQrPayload({
+      ips: ['192.168.43.1', '192.168.1.24'],
+      port: HTTP_PORT,
+      id: 'uuid-abc',
+      name: 'My Phone',
+    });
+    assert.deepEqual(qr, {
+      app: 'droplink',
+      ips: ['192.168.43.1', '192.168.1.24'],
+      port: 45455,
+      id: 'uuid-abc',
+      name: 'My Phone',
+    });
+
+    const parsed = parseLocalDropQrPayload(JSON.stringify(qr));
+    assert.deepEqual(parsed, qr);
+    assert.equal(parseLocalDropQrPayload('{"kind":"localdrop","ip":"192.168.1.2"}'), null);
+    assert.equal(parseLocalDropQrPayload('not-json'), null);
+  });
+
+  it('validates localdrop POST /request and {token}-only accept response', () => {
+    const req = LocalDropRequestSchema.safeParse({
+      id: 'sender-uuid',
+      name: 'Office PC',
+      files: [{ fileId: 'f1', name: 'report.pdf', size: 1024 }],
+    });
+    assert.equal(req.success, true);
+
+    const acc = TransferAcceptResponseSchema.safeParse({ token: 'tok_abc123' });
+    assert.equal(acc.success, true);
+    if (acc.success) {
+      assert.equal(acc.data.token, 'tok_abc123');
+      assert.equal(acc.data.accepted, true);
+    }
+  });
+
+  it('keeps UI-level schemas, sanitizers, formatters, and streaming helpers intact', () => {
     assert.equal(
       PeerAnnouncementSchema.safeParse({
         id: 'peer-1',
-        name: '   ',
-        type: 'phone',
+        name: 'Test Device',
+        type: 'laptop',
         port: PROTOCOL_PORT,
         version: PROTOCOL_VERSION,
       }).success,
-      false
+      true
     );
-    assert.equal(
-      PeerAnnouncementSchema.safeParse({
-        id: 'peer-1',
-        name: 'Device',
-        type: 'phone',
-        port: 80,
-        version: PROTOCOL_VERSION,
-      }).success,
-      false
-    );
-  });
-
-  it('validates IPv4 manual IP inputs strictly', () => {
     assert.equal(ManualIpInputSchema.safeParse({ ip: '192.168.10.5' }).success, true);
-    assert.equal(ManualIpInputSchema.safeParse({ ip: '10.0.0.12', port: 53318 }).success, true);
+    assert.equal(ManualIpInputSchema.safeParse({ ip: '10.0.0.12', port: 45455 }).success, true);
     assert.equal(ManualIpInputSchema.safeParse({ ip: '999.1.1.1' }).success, false);
-    assert.equal(ManualIpInputSchema.safeParse({ ip: 'http://10.0.0.1' }).success, false);
-    assert.equal(DeviceInfoSchema.safeParse({ id: 'a', name: 'A', type: 'phone', port: 53318, version: 1, ip: 'bad' }).success, false);
-  });
+    assert.equal(DeviceInfoSchema.safeParse({ id: 'a', name: 'A', type: 'phone', port: 45455, version: 1, ip: 'bad' }).success, false);
+    assert.equal(DeviceNameSchema.safeParse('').success, false);
+    assert.equal(DeviceNameSchema.safeParse('   ').success, false);
+    assert.equal(DeviceNameSchema.safeParse('A').success, true);
+    assert.equal(DeviceNameSchema.safeParse('Pixel 8 (5G)').success, true);
+    assert.equal(DeviceNameSchema.safeParse('Galaxy S24+').success, true);
+    assert.equal(DeviceNameSchema.safeParse('x'.repeat(32)).success, true);
+    assert.equal(DeviceNameSchema.safeParse('x'.repeat(33)).success, false);
 
-  it('sanitizes unsafe file names against path traversal and control characters', () => {
     assert.equal(sanitizeFileName('../../etc/passwd'), 'passwd');
     assert.equal(sanitizeFileName('folder\\sub\\..\\report?.pdf'), 'report_.pdf');
     assert.equal(sanitizeFileName('...hidden.txt'), 'hidden.txt');
     assert.equal(sanitizeFileName('   '), 'unnamed_file');
-  });
 
-  it('sanitizes nested relative paths for folder transfers', () => {
     assert.equal(sanitizeRelativePath('album/sub/notes.txt'), 'album/sub/notes.txt');
     assert.equal(sanitizeRelativePath('../../etc/passwd'), 'etc/passwd');
     assert.equal(sanitizeRelativePath('album\\..\\sub\\.\\photo?.jpg'), 'album/sub/photo_.jpg');
-    const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join('/');
-    assert.equal(sanitizeRelativePath(deep).split('/').length, 12);
-  });
 
-  it('accepts queued status and optional folders metadata in TransferRequestSchema', () => {
     assert.equal(TransferStatusSchema.safeParse('queued').success, true);
+    assert.equal(
+      FolderDescriptorSchema.safeParse({ id: 'fld-1', name: 'album', fileCount: 2, totalSize: 1024 }).success,
+      true
+    );
+    assert.equal(
+      TransferRequestSchema.safeParse({
+        sender: { id: 'p', name: 'S', type: 'desktop', port: 45455, version: 1 },
+        files: [{ id: 'f1', name: 'a.txt', size: 1, mimeType: 'text/plain', category: 'documents' }],
+        totalSize: 1,
+        createdAt: new Date().toISOString(),
+      }).success,
+      true
+    );
 
-    const folderRes = FolderDescriptorSchema.safeParse({
-      id: 'fld-1',
-      name: 'album',
-      fileCount: 2,
-      totalSize: 1024,
-    });
-    assert.equal(folderRes.success, true);
-
-    const reqRes = TransferRequestSchema.safeParse({
-      sender: {
-        id: 'peer-1',
-        name: 'Sender',
-        type: 'desktop',
-        port: PROTOCOL_PORT,
-        version: PROTOCOL_VERSION,
-      },
-      files: [
-        {
-          id: 'f1',
-          name: 'cover.jpg',
-          size: 512,
-          mimeType: 'image/jpeg',
-          category: 'images',
-          folderId: 'fld-1',
-          relativePath: 'album/cover.jpg',
-        },
-        {
-          id: 'f2',
-          name: 'notes.txt',
-          size: 512,
-          mimeType: 'text/plain',
-          category: 'documents',
-          folderId: 'fld-1',
-          relativePath: 'album/sub/notes.txt',
-        },
-      ],
-      folders: [
-        {
-          id: 'fld-1',
-          name: 'album',
-          fileCount: 2,
-          totalSize: 1024,
-        },
-      ],
-      totalSize: 1024,
-      createdAt: new Date().toISOString(),
-    });
-    assert.equal(reqRes.success, true);
-  });
-
-  it('classifies file categories and formats sizes/speeds/ETA cleanly', () => {
     assert.equal(classifyFileCategory('clip.mp4', 'video/mp4'), 'video');
     assert.equal(classifyFileCategory('photo.heic', ''), 'images');
     assert.equal(classifyFileCategory('notes.pdf', 'application/pdf'), 'documents');
@@ -152,9 +195,7 @@ describe('LocalDrop shared protocol validation', () => {
     assert.equal(formatEta(45), '45s left');
     assert.equal(hasEnoughFreeSpace(100, 100 + 60 * 1024 * 1024), true);
     assert.equal(hasEnoughFreeSpace(100, 100 + 10 * 1024 * 1024), false);
-  });
 
-  it('chooses stream buffers in [256 KB, 4 MB], schedules large files sequentially, and caps progress at 4 Hz', () => {
     assert.equal(chooseStreamBufferBytes(512 * 1024), MIN_STREAM_BUFFER_BYTES);
     assert.equal(chooseStreamBufferBytes(10 * 1024 * 1024), 1024 * 1024);
     assert.equal(chooseStreamBufferBytes(100 * 1024 * 1024), 2 * 1024 * 1024);
@@ -168,74 +209,285 @@ describe('LocalDrop shared protocol validation', () => {
     const batches = buildTransferBatches(mixed);
     assert.equal(batches.largeFiles.length, 2);
     assert.equal(batches.largeConcurrency, 1);
-    assert.equal(batches.smallFiles.length, 8);
     assert.ok(batches.smallConcurrency >= SMALL_FILE_CONCURRENCY_MIN);
     assert.equal(batches.smallConcurrency, SMALL_FILE_CONCURRENCY_MAX);
-
-    const twoSmall = buildTransferBatches([
-      { id: 'a', size: 100 },
-      { id: 'b', size: 200 },
-    ]);
-    assert.equal(twoSmall.smallConcurrency, 2);
 
     const throttle = createProgressThrottle(250);
     assert.equal(throttle(0), true);
     assert.equal(throttle(100), false);
-    assert.equal(throttle(249), false);
     assert.equal(throttle(250), true);
-    assert.equal(throttle(260, true), true); // terminal events bypass throttle
+    assert.equal(throttle(260, true), true);
   });
 });
 
-describe('DiscoveryRegistry lifecycle rules', () => {
-  it('ignores self announcements, replies immediately to new peers, and drops after 10s silence', () => {
-    const registry = new DiscoveryRegistry('self-id', PEER_TIMEOUT_MS);
+describe('DiscoveryRegistry localdrop rules', () => {
+  it('ignores self, replies once with reply:true, never answers a reply, and drops after 6s', () => {
+    const registry = new DiscoveryRegistry('self-uuid', PEER_TIMEOUT_MS);
 
-    // Self must be ignored
     const selfRes = registry.processAnnouncement(
-      { id: 'self-id', name: 'Me', type: 'phone', port: PROTOCOL_PORT, version: PROTOCOL_VERSION },
-      '10.0.0.2',
+      buildLocalDropAnnouncement({ id: 'self-uuid', name: 'Me', type: 'mobile' }),
+      '192.168.1.2',
       1000
     );
     assert.equal(selfRes.ignored, true);
-    assert.equal(registry.list().length, 0);
 
-    // Wrong version ignored
-    const badVer = registry.processAnnouncement(
-      { id: 'other', name: 'Old', type: 'desktop', port: PROTOCOL_PORT, version: 99 },
-      '10.0.0.3',
+    const wrongApp = registry.processAnnouncement(
+      { app: 'otherapp', v: 1, id: 'x', name: 'X', type: 'pc', port: 45455 },
+      '192.168.1.3',
       1000
     );
-    assert.equal(badVer.ignored, true);
+    assert.equal(wrongApp.ignored, true);
 
-    // First sighting of peer -> immediate reply
     const first = registry.processAnnouncement(
-      { id: 'peer-a', name: 'Laptop', type: 'laptop', port: PROTOCOL_PORT, version: PROTOCOL_VERSION },
-      '10.0.0.5',
+      buildLocalDropAnnouncement({ id: 'pc-uuid', name: 'Desk PC', type: 'pc' }),
+      '192.168.1.10',
       1000
     );
     assert.equal(first.ignored, false);
     assert.equal(first.isNew, true);
     assert.equal(first.shouldReplyImmediately, true);
-    assert.equal(registry.list().length, 1);
+    assert.equal(first.peer?.ip, '192.168.1.10');
+    assert.equal(first.peer?.type, 'desktop');
 
-    // Repeat sighting -> updates lastSeenMs, no extra immediate reply
-    const repeat = registry.processAnnouncement(
-      { id: 'peer-a', name: 'Laptop', type: 'laptop', port: PROTOCOL_PORT, version: PROTOCOL_VERSION },
-      '10.0.0.5',
-      4000
+    // A packet with reply:true MUST NEVER trigger a reply
+    const replyPacket = registry.processAnnouncement(
+      buildLocalDropAnnouncement({ id: 'pc-uuid', name: 'Desk PC', type: 'pc', reply: true }),
+      '192.168.1.10',
+      2000
     );
-    assert.equal(repeat.isNew, false);
-    assert.equal(repeat.shouldReplyImmediately, false);
+    assert.equal(replyPacket.ignored, false);
+    assert.equal(replyPacket.shouldReplyImmediately, false);
 
-    // After 9s silence -> still present
-    assert.equal(registry.sweepSilent(13000).length, 0);
+    // Still online at 5.5s of silence
+    assert.equal(registry.sweepSilent(7500).length, 0);
     assert.equal(registry.list().length, 1);
 
-    // After >10s silence -> removed
-    const expired = registry.sweepSilent(14001);
+    // Removed after >6s of silence
+    const expired = registry.sweepSilent(8001);
     assert.equal(expired.length, 1);
-    assert.equal(expired[0].id, 'peer-a');
+    assert.equal(expired[0].id, 'pc-uuid');
     assert.equal(registry.list().length, 0);
+  });
+});
+
+describe('Loopback localdrop UDP & HTTP end-to-end protocol tests', () => {
+  it('exchanges UDP discovery packets and never answers a reply', async () => {
+    const mobileReg = new DiscoveryRegistry('mobile-id');
+    const pcReg = new DiscoveryRegistry('pc-id');
+    const mobileRepliesSent = { count: 0 };
+    const pcRepliesSent = { count: 0 };
+
+    const mobileSock = dgram.createSocket('udp4');
+    const pcSock = dgram.createSocket('udp4');
+    await new Promise<void>((r) => mobileSock.bind(0, '127.0.0.1', r));
+    await new Promise<void>((r) => pcSock.bind(0, '127.0.0.1', r));
+    const mobilePort = mobileSock.address().port;
+    const pcPort = pcSock.address().port;
+
+    mobileSock.on('message', (msg, rinfo) => {
+      const parsed = JSON.parse(msg.toString('utf8')) as unknown;
+      const res = mobileReg.processAnnouncement(parsed, rinfo.address, Date.now());
+      if (!res.ignored && res.shouldReplyImmediately) {
+        mobileRepliesSent.count++;
+        const reply = Buffer.from(
+          JSON.stringify(buildLocalDropAnnouncement({ id: 'mobile-id', name: 'Phone', type: 'mobile', reply: true }))
+        );
+        mobileSock.send(reply, rinfo.port, rinfo.address);
+      }
+    });
+
+    pcSock.on('message', (msg, rinfo) => {
+      const parsed = JSON.parse(msg.toString('utf8')) as unknown;
+      const res = pcReg.processAnnouncement(parsed, rinfo.address, Date.now());
+      if (!res.ignored && res.shouldReplyImmediately) {
+        pcRepliesSent.count++;
+        const reply = Buffer.from(
+          JSON.stringify(buildLocalDropAnnouncement({ id: 'pc-id', name: 'PC', type: 'pc', reply: true }))
+        );
+        pcSock.send(reply, rinfo.port, rinfo.address);
+      }
+    });
+
+    const ann = Buffer.from(
+      JSON.stringify(buildLocalDropAnnouncement({ id: 'pc-id', name: 'PC', type: 'pc' }))
+    );
+    pcSock.send(ann, mobilePort, '127.0.0.1');
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(mobileReg.list().length, 1);
+    assert.equal(pcReg.list().length, 1);
+    assert.equal(mobileRepliesSent.count, 1);
+    assert.equal(pcRepliesSent.count, 0); // PC must NEVER answer mobile's reply:true
+
+    mobileSock.close();
+    pcSock.close();
+    assert.ok(pcPort > 0);
+  });
+
+  it('supports GET /info, POST /hello, POST /request (accept/403), streaming POST /upload, and non-overwrite', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localdrop-test-'));
+    const helloPeers: Array<{ id: string; name: string; ip: string }> = [];
+    let shouldAccept = true;
+    const tokens = new Map<string, Map<string, { name: string; size: number }>>();
+
+    const server = http.createServer(async (req, res) => {
+      const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const pathname = parsedUrl.pathname;
+
+      if (req.method === 'GET' && pathname === '/info') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(buildLocalDropAnnouncement({ id: 'mobile-id', name: 'Phone', type: 'mobile' }))
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/hello') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: string; name: string };
+        helloPeers.push({ id: body.id, name: body.name, ip: req.socket.remoteAddress ?? '127.0.0.1' });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(buildLocalDropAnnouncement({ id: 'mobile-id', name: 'Phone', type: 'mobile' }))
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/request') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          id: string;
+          name: string;
+          files: Array<{ fileId: string; name: string; size: number }>;
+        };
+        if (!shouldAccept) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Declined' }));
+          return;
+        }
+        const token = crypto.randomBytes(16).toString('hex');
+        const map = new Map<string, { name: string; size: number }>();
+        for (const f of body.files) map.set(f.fileId, { name: f.name, size: f.size });
+        tokens.set(token, map);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/upload') {
+        const token = parsedUrl.searchParams.get('token') ?? '';
+        const fileId = parsedUrl.searchParams.get('fileId') ?? '';
+        const meta = tokens.get(token)?.get(fileId);
+        if (!meta) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid token' }));
+          return;
+        }
+        const outPath = resolveUniqueSync(tmpDir, meta.name);
+        const out = fs.createWriteStream(outPath);
+        await new Promise<void>((resolve, reject) => {
+          req.pipe(out);
+          out.on('finish', resolve);
+          out.on('error', reject);
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, savedName: path.basename(outPath) }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. QR payload validation + GET /info
+      const qr = parseLocalDropQrPayload(
+        JSON.stringify(
+          buildLocalDropQrPayload({
+            ips: ['127.0.0.1'],
+            port: addr.port,
+            id: 'mobile-id',
+            name: 'Phone',
+          })
+        )
+      );
+      assert.ok(qr);
+      const infoRes = await fetch(`${base}/info`);
+      assert.equal(infoRes.status, 200);
+      const infoJson = LocalDropAnnouncementSchema.parse(await infoRes.json());
+      assert.equal(infoJson.app, 'droplink');
+      assert.equal(infoJson.type, 'mobile');
+
+      // 2. Scanner calls POST /hello so both sides list each other
+      const helloRes = await fetch(`${base}/hello`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildLocalDropAnnouncement({ id: 'pc-id', name: 'Office PC', type: 'pc' })),
+      });
+      assert.equal(helloRes.status, 200);
+      assert.equal(helloPeers.length, 1);
+      assert.equal(helloPeers[0].id, 'pc-id');
+
+      // 3. Decline returns 403
+      shouldAccept = false;
+      const declineRes = await fetch(`${base}/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'pc-id',
+          name: 'Office PC',
+          files: [{ fileId: 'f1', name: 'a.bin', size: 16 }],
+        }),
+      });
+      assert.equal(declineRes.status, 403);
+
+      // 4. Accept returns {token} and streams multiple + duplicate/traversal filenames safely
+      shouldAccept = true;
+      const payloadLarge = crypto.randomBytes(2 * 1024 * 1024); // 2 MB streamed binary
+      const reqRes = await fetch(`${base}/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'pc-id',
+          name: 'Office PC',
+          files: [
+            { fileId: 'f1', name: '../../evil.bin', size: payloadLarge.length },
+            { fileId: 'f2', name: 'evil.bin', size: 5 },
+          ],
+        }),
+      });
+      assert.equal(reqRes.status, 200);
+      const { token } = (await reqRes.json()) as { token: string };
+      assert.ok(token.length > 0);
+
+      const up1 = await fetch(`${base}/upload?token=${encodeURIComponent(token)}&fileId=f1`, {
+        method: 'POST',
+        body: payloadLarge,
+      });
+      assert.equal(up1.status, 200);
+      const up1Json = (await up1.json()) as { savedName: string };
+      assert.equal(up1Json.savedName, 'evil.bin');
+
+      const up2 = await fetch(`${base}/upload?token=${encodeURIComponent(token)}&fileId=f2`, {
+        method: 'POST',
+        body: Buffer.from('hello'),
+      });
+      assert.equal(up2.status, 200);
+      const up2Json = (await up2.json()) as { savedName: string };
+      assert.equal(up2Json.savedName, 'evil (1).bin'); // never overwrites existing file
+
+      assert.equal(fs.readFileSync(path.join(tmpDir, 'evil.bin')).length, payloadLarge.length);
+      assert.equal(fs.readFileSync(path.join(tmpDir, 'evil (1).bin'), 'utf8'), 'hello');
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

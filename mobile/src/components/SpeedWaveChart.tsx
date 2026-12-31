@@ -2,7 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { LayoutChangeEvent, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { SpeedSample } from '../shared/protocol';
-import { colors, fonts, radius } from '../theme/tokens';
+import { fonts, radius, ThemeColors } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 
 interface Props {
   samples: SpeedSample[];
@@ -11,6 +12,8 @@ interface Props {
 }
 
 export function SpeedWaveChart({ samples, active, failed = false }: Props) {
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [width, setWidth] = useState(260);
   const height = 74;
   const padTop = 18;
@@ -57,7 +60,7 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
 
   const fillColor = active ? colors.accent : failed ? colors.error : colors.chipGrey;
   const fillOpacity = active ? 0.92 : failed ? 0.14 : 0.18;
-  const strokeColor = failed ? colors.error : colors.ink;
+  const strokeColor = failed ? colors.error : active ? colors.onAccent : colors.ink;
 
   return (
     <View style={styles.wrap} onLayout={onLayout} accessibilityLabel={`Speed ${lastPt.mbps.toFixed(1)} MB per second`}>
@@ -66,7 +69,7 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
       </View>
 
       <Svg width={width} height={height}>
-        <Line x1={0} y1={height - 6} x2={width} y2={height - 6} stroke={colors.line} strokeOpacity={0.14} strokeWidth={1} />
+        <Line x1={0} y1={height - 6} x2={width} y2={height - 6} stroke={colors.line} strokeOpacity={0.22} strokeWidth={1} />
         <Path d={areaPath} fill={fillColor} fillOpacity={fillOpacity} />
         <Path d={linePath} fill="none" stroke={strokeColor} strokeWidth={1.5} />
         <Circle cx={lastPt.x} cy={lastPt.y} r={4} fill={active ? colors.accent : colors.white} stroke={strokeColor} strokeWidth={1.5} />
@@ -75,27 +78,28 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
-  wrap: {
-    borderRadius: radius.inner,
-    backgroundColor: colors.surface,
-    overflow: 'hidden',
-    paddingTop: 8,
-  },
-  tooltip: {
-    position: 'absolute',
-    top: 8,
-    right: 10,
-    zIndex: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.ink,
-    paddingHorizontal: 10,
-    paddingVertical: 2,
-  },
-  tooltipText: {
-    fontFamily: fonts.medium,
-    fontSize: 11,
-    color: colors.white,
-    fontVariant: ['tabular-nums'],
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    wrap: {
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      overflow: 'hidden',
+      paddingTop: 8,
+    },
+    tooltip: {
+      position: 'absolute',
+      top: 8,
+      right: 10,
+      zIndex: 2,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      paddingHorizontal: 10,
+      paddingVertical: 2,
+    },
+    tooltipText: {
+      fontFamily: fonts.medium,
+      fontSize: 11,
+      color: colors.onInk,
+      fontVariant: ['tabular-nums'],
+    },
+  });

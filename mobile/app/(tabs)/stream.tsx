@@ -1,12 +1,15 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Radio, MonitorPlay, Wifi } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
-import { colors, fonts, radius, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
+import { useTheme } from '../../src/theme/useTheme';
 
 export default function StreamScreen() {
   const router = useRouter();
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
 
   return (
     <View style={styles.root}>
@@ -52,29 +55,30 @@ export default function StreamScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg },
-  scroll: { padding: 16, gap: 14, paddingBottom: 100 },
-  hero: {
-    borderRadius: radius.card,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.12)',
-    paddingHorizontal: 24,
-    paddingVertical: 36,
-    alignItems: 'center',
-  },
-  iconWrap: { width: 56, height: 56, borderRadius: radius.pill, backgroundColor: colors.white, alignItems: 'center', justifyContent: 'center' },
-  kicker: { marginTop: 14, fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
-  title: { marginTop: 4, fontFamily: fonts.medium, fontSize: 22, color: colors.ink, textAlign: 'center' },
-  body: { marginTop: 10, maxWidth: 280, fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', lineHeight: 20 },
-  backBtn: { marginTop: 24, minHeight: TOUCH_TARGET_MIN, borderRadius: radius.pill, backgroundColor: colors.ink, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center' },
-  backText: { fontFamily: fonts.medium, fontSize: 14, color: colors.white },
-  featureCard: { borderRadius: radius.card, backgroundColor: colors.white, borderWidth: 1, borderColor: 'rgba(58,58,54,0.12)', padding: 16, gap: 12 },
-  featureRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
-  featureIcon: { width: 36, height: 36, borderRadius: radius.pill, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center' },
-  featureCopy: { flex: 1 },
-  featureTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
-  featureBody: { marginTop: 2, fontFamily: fonts.regular, fontSize: 13, color: colors.muted, lineHeight: 18 },
-  divider: { height: 1, backgroundColor: 'rgba(58,58,54,0.10)' },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    root: { flex: 1, backgroundColor: colors.bg },
+    scroll: { padding: 16, gap: 14, paddingBottom: 100 },
+    hero: {
+      borderRadius: radius.card,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingHorizontal: 24,
+      paddingVertical: 36,
+      alignItems: 'center',
+    },
+    iconWrap: { width: 56, height: 56, borderRadius: radius.pill, backgroundColor: colors.white, alignItems: 'center', justifyContent: 'center' },
+    kicker: { marginTop: 14, fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+    title: { marginTop: 4, fontFamily: fonts.medium, fontSize: 22, color: colors.ink, textAlign: 'center' },
+    body: { marginTop: 10, maxWidth: 280, fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', lineHeight: 20 },
+    backBtn: { marginTop: 24, minHeight: TOUCH_TARGET_MIN, borderRadius: radius.pill, backgroundColor: colors.ink, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center' },
+    backText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    featureCard: { borderRadius: radius.card, backgroundColor: colors.white, borderWidth: 1, borderColor: colors.border, padding: 16, gap: 12 },
+    featureRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+    featureIcon: { width: 36, height: 36, borderRadius: radius.pill, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center' },
+    featureCopy: { flex: 1 },
+    featureTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+    featureBody: { marginTop: 2, fontFamily: fonts.regular, fontSize: 13, color: colors.muted, lineHeight: 18 },
+    divider: { height: 1, backgroundColor: colors.divider },
+  });

@@ -9,10 +9,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildLocalDropQrPayload,
   FileCategory,
   formatBytes,
   PROTOCOL_PORT,
-  PROTOCOL_VERSION,
 } from '../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceIcon } from './DeviceIcon';
@@ -142,14 +142,14 @@ export const DeviceQrModal: React.FC = () => {
 
   if (!showQrModal) return null;
 
-  const qrValue = JSON.stringify({
-    v: PROTOCOL_VERSION,
-    id: localDeviceId || 'local',
-    name: localDeviceName,
-    ip: localIp,
-    port: localPort,
-    type: 'phone',
-  });
+  const qrValue = JSON.stringify(
+    buildLocalDropQrPayload({
+      ips: localIp ? [localIp] : [],
+      port: localPort,
+      id: localDeviceId || 'local',
+      name: localDeviceName,
+    })
+  );
 
   return (
     <div

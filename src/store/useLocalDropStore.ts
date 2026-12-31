@@ -443,7 +443,9 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
 
     set((state) => ({
       transfers: state.transfers.map((t) =>
-        t.id === tempId ? { ...t, sessionId: response.sessionId, status: 'sending' } : t
+        t.id === tempId
+          ? { ...t, sessionId: response.sessionId ?? response.token.slice(0, 24), status: 'sending' }
+          : t
       ),
     }));
     return { ok: true };
@@ -543,7 +545,9 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         }
         set((state) => ({
           transfers: state.transfers.map((t) =>
-            t.id === id ? { ...t, sessionId: response.sessionId, status: 'sending' } : t
+            t.id === id
+              ? { ...t, sessionId: response.sessionId ?? response.token.slice(0, 24), status: 'sending' }
+              : t
           ),
         }));
       } catch (e) {

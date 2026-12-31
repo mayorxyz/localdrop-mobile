@@ -1,8 +1,9 @@
 import {
   DeviceInfo,
+  fromLocalDropWireType,
+  LocalDropAnnouncement,
+  LocalDropAnnouncementSchema,
   PEER_TIMEOUT_MS,
-  PeerAnnouncement,
-  PeerAnnouncementSchema,
   PROTOCOL_VERSION,
 } from '../shared/protocol';
 
@@ -15,10 +16,12 @@ export interface ProcessAnnouncementResult {
 
 /**
  * Pure discovery state machine mirroring Kotlin's LocalDropDiscovery rules:
- * - Validates incoming PeerAnnouncement strictly
+ * - Validates incoming localdrop announcement strictly (app="droplink", v=1)
  * - Ignores self (matching localDeviceId)
- * - Flags new/changed peers for immediate reply
- * - Expires silent peers after PEER_TIMEOUT_MS (10s)
+ * - Takes IP from the packet source address
+ * - Replies directly to non-reply senders with "reply":true
+ * - Never answers a packet that has "reply":true
+ * - Expires silent peers after PEER_TIMEOUT_MS (6s)
  */
 export class DiscoveryRegistry {
   private readonly peers = new Map<string, DeviceInfo>();
@@ -33,12 +36,12 @@ export class DiscoveryRegistry {
     senderIp: string,
     nowMs: number
   ): ProcessAnnouncementResult {
-    const parsed = PeerAnnouncementSchema.safeParse(raw);
+    const parsed = LocalDropAnnouncementSchema.safeParse(raw);
     if (!parsed.success) {
       return { ignored: true, isNew: false, shouldReplyImmediately: false };
     }
-    const ann: PeerAnnouncement = parsed.data;
-    if (ann.version !== PROTOCOL_VERSION) {
+    const ann: LocalDropAnnouncement = parsed.data;
+    if (ann.v !== PROTOCOL_VERSION) {
       return { ignored: true, isNew: false, shouldReplyImmediately: false };
     }
     if (ann.id === this.localDeviceId) {
@@ -47,14 +50,13 @@ export class DiscoveryRegistry {
 
     const prev = this.peers.get(ann.id);
     const isNew = !prev;
-    const changed = prev ? prev.ip !== senderIp || prev.name !== ann.name : false;
 
     const peer: DeviceInfo = {
       id: ann.id,
       name: ann.name,
-      type: ann.type,
+      type: fromLocalDropWireType(ann.type),
       port: ann.port,
-      version: ann.version,
+      version: ann.v,
       ip: senderIp,
       online: true,
       trusted: prev?.trusted ?? false,
@@ -66,7 +68,7 @@ export class DiscoveryRegistry {
     return {
       ignored: false,
       isNew,
-      shouldReplyImmediately: isNew || changed,
+      shouldReplyImmediately: ann.reply !== true,
       peer,
     };
   }

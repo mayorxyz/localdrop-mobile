@@ -3,7 +3,17 @@ import { EventSubscription, NativeModule, requireNativeModule } from 'expo-modul
 export interface NativeServerState {
   running: boolean;
   localIp: string;
+  localIps?: string[];
   port: number;
+}
+
+export interface NativeSaveLocation {
+  mode: 'default' | 'saf';
+  label: string;
+  displayPath: string;
+  treeUri: string | null;
+  fellBack: boolean;
+  fallbackMessage: string | null;
 }
 
 export interface NativePeerInfo {
@@ -78,21 +88,28 @@ type LocalDropEvents = {
   onServerState: (event: NativeServerState) => void;
   onPeerDiscovered: (event: NativePeerInfo) => void;
   onPeerLost: (event: NativePeerLostPayload) => void;
+  onSaveLocationChanged: (event: NativeSaveLocation) => void;
 };
 
 declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
   getLocalDeviceId(): Promise<string>;
+  getDeviceName(): Promise<string>;
   getLocalIp(): Promise<string>;
+  getLocalIps(): Promise<string[]>;
   getFreeStorageBytes(): Promise<number>;
+  getSaveLocation(): Promise<NativeSaveLocation>;
+  setCustomSaveFolder(treeUri: string): Promise<NativeSaveLocation>;
+  resetSaveFolder(): Promise<NativeSaveLocation>;
   startServer(port: number, deviceName: string): Promise<NativeServerState>;
   stopServer(): Promise<void>;
   startDiscovery(port: number, deviceName: string): Promise<boolean>;
   stopDiscovery(): Promise<void>;
   announceNow(): Promise<void>;
-  updateDeviceName(name: string): Promise<void>;
-  setSaveFolder(folder: string): Promise<void>;
+  updateDeviceName(name: string): Promise<string>;
+  setSaveFolder(folder: string): Promise<NativeSaveLocation>;
   respondToIncoming(requestId: string, accepted: boolean, reason: string | null): Promise<string | null>;
   fetchPeerInfo(ip: string, port: number): Promise<NativePeerInfo>;
+  sendHello(ip: string, port: number): Promise<NativePeerInfo>;
   requestTransfer(
     ip: string,
     port: number,
@@ -117,8 +134,14 @@ const LocalDropNative = requireNativeModule<LocalDropNativeModule>('LocalDropNat
 
 export const LocalDropNativeBridge = {
   getLocalDeviceId: (): Promise<string> => LocalDropNative.getLocalDeviceId(),
+  getDeviceName: (): Promise<string> => LocalDropNative.getDeviceName(),
   getLocalIp: (): Promise<string> => LocalDropNative.getLocalIp(),
+  getLocalIps: (): Promise<string[]> => LocalDropNative.getLocalIps(),
   getFreeStorageBytes: (): Promise<number> => LocalDropNative.getFreeStorageBytes(),
+  getSaveLocation: (): Promise<NativeSaveLocation> => LocalDropNative.getSaveLocation(),
+  setCustomSaveFolder: (treeUri: string): Promise<NativeSaveLocation> =>
+    LocalDropNative.setCustomSaveFolder(treeUri),
+  resetSaveFolder: (): Promise<NativeSaveLocation> => LocalDropNative.resetSaveFolder(),
   startServer: (port: number, deviceName: string): Promise<NativeServerState> =>
     LocalDropNative.startServer(port, deviceName),
   stopServer: (): Promise<void> => LocalDropNative.stopServer(),
@@ -126,12 +149,15 @@ export const LocalDropNativeBridge = {
     LocalDropNative.startDiscovery(port, deviceName),
   stopDiscovery: (): Promise<void> => LocalDropNative.stopDiscovery(),
   announceNow: (): Promise<void> => LocalDropNative.announceNow(),
-  updateDeviceName: (name: string): Promise<void> => LocalDropNative.updateDeviceName(name),
-  setSaveFolder: (folder: string): Promise<void> => LocalDropNative.setSaveFolder(folder),
+  updateDeviceName: (name: string): Promise<string> => LocalDropNative.updateDeviceName(name),
+  setSaveFolder: (folder: string): Promise<NativeSaveLocation> =>
+    LocalDropNative.setSaveFolder(folder),
   respondToIncoming: (requestId: string, accepted: boolean, reason?: string): Promise<string | null> =>
     LocalDropNative.respondToIncoming(requestId, accepted, reason ?? null),
-  fetchPeerInfo: (ip: string, port = 53318): Promise<NativePeerInfo> =>
+  fetchPeerInfo: (ip: string, port = 45455): Promise<NativePeerInfo> =>
     LocalDropNative.fetchPeerInfo(ip, port),
+  sendHello: (ip: string, port = 45455): Promise<NativePeerInfo> =>
+    LocalDropNative.sendHello(ip, port),
   requestTransfer: (
     ip: string,
     port: number,
@@ -173,4 +199,8 @@ export const LocalDropNativeBridge = {
   addPeerLostListener: (
     listener: (event: NativePeerLostPayload) => void
   ): EventSubscription => LocalDropNative.addListener('onPeerLost', listener),
+
+  addSaveLocationChangedListener: (
+    listener: (event: NativeSaveLocation) => void
+  ): EventSubscription => LocalDropNative.addListener('onSaveLocationChanged', listener),
 };

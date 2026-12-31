@@ -1,19 +1,22 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
-import { colors, fonts } from '../theme/tokens';
+import { fonts, ThemeColors } from '../theme/tokens';
+import { useTheme } from '../theme/useTheme';
 
 interface Props {
   title: string;
 }
 
 /**
- * Dark top band (#5F605C) joined seamlessly to the #E0E0D8 app-name tab
+ * Top band joined seamlessly to the app-name tab
  * with an inverted S-curve rendered via react-native-svg.
  */
 export function TopSCurveHeader({ title }: Props) {
   const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
 
   return (
     <View style={[styles.container, { paddingTop: Math.max(insets.top, 12) }]}>
@@ -40,47 +43,48 @@ export function TopSCurveHeader({ title }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    backgroundColor: colors.topBar,
-  },
-  topRow: {
-    paddingHorizontal: 16,
-    paddingTop: 8,
-    paddingBottom: 6,
-  },
-  subLabel: {
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    color: 'rgba(255,255,255,0.75)',
-  },
-  curveRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    height: 46,
-    backgroundColor: colors.topBar,
-  },
-  tab: {
-    height: 46,
-    backgroundColor: colors.bg,
-    paddingLeft: 20,
-    paddingRight: 16,
-    paddingTop: 8,
-    justifyContent: 'center',
-    borderTopRightRadius: 22,
-  },
-  title: {
-    fontFamily: fonts.medium,
-    fontSize: 20,
-    color: colors.ink,
-  },
-  svg: {
-    marginLeft: -1,
-  },
-  baseline: {
-    flex: 1,
-    height: 6,
-    backgroundColor: colors.bg,
-    marginLeft: -1,
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    container: {
+      backgroundColor: colors.topBar,
+    },
+    topRow: {
+      paddingHorizontal: 16,
+      paddingTop: 8,
+      paddingBottom: 6,
+    },
+    subLabel: {
+      fontFamily: fonts.regular,
+      fontSize: 12,
+      color: colors.topBarSub,
+    },
+    curveRow: {
+      flexDirection: 'row',
+      alignItems: 'flex-end',
+      height: 46,
+      backgroundColor: colors.topBar,
+    },
+    tab: {
+      height: 46,
+      backgroundColor: colors.bg,
+      paddingLeft: 20,
+      paddingRight: 16,
+      paddingTop: 8,
+      justifyContent: 'center',
+      borderTopRightRadius: 22,
+    },
+    title: {
+      fontFamily: fonts.medium,
+      fontSize: 20,
+      color: colors.ink,
+    },
+    svg: {
+      marginLeft: -1,
+    },
+    baseline: {
+      flex: 1,
+      height: 6,
+      backgroundColor: colors.bg,
+      marginLeft: -1,
+    },
+  });

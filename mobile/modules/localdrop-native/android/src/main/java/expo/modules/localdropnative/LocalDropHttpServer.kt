@@ -9,11 +9,12 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -35,7 +36,6 @@ data class IncomingSession(
     val senderIp: String,
     val senderName: String,
     val files: Map<String, IncomingFileMeta>,
-    val folderRoots: ConcurrentHashMap<String, File> = ConcurrentHashMap(),
     val partFiles: ConcurrentHashMap<String, File> = ConcurrentHashMap(),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
     @Volatile var lastActivityMs: Long = System.currentTimeMillis()
@@ -47,13 +47,22 @@ data class PendingApproval(
     val deferred: CompletableDeferred<Pair<Boolean, String?>>
 )
 
+/**
+ * HTTP server on port 45455 implementing the exact localdrop v1 endpoints:
+ * - GET  /info                       -> discovery JSON
+ * - POST /hello                      -> registers caller peer and returns own discovery JSON
+ * - POST /request                    -> Accept returns 200 {token}; decline returns 403
+ * - POST /upload?token=&fileId=      -> raw streamed upload (Content-Length or chunked)
+ * - POST /cancel?token=              -> cancels active session and removes temp files
+ */
 class LocalDropHttpServer(
     private val port: Int,
     private val deviceId: String,
-    private var deviceName: String,
+    @Volatile private var deviceName: String,
     private val wifiLock: LocalDropWifiLock,
     private val storage: LocalDropStorage,
-    private val saveFolderProvider: () -> String,
+    private val onSaveLocationFallback: (LocalDropSaveLocation) -> Unit,
+    private val onHelloPeer: (id: String, name: String, wireType: String, ip: String, port: Int) -> Unit,
     private val onIncomingRequest: (Map<String, Any?>) -> Unit,
     private val onProgress: (Map<String, Any?>) -> Unit
 ) {
@@ -63,11 +72,12 @@ class LocalDropHttpServer(
     private val executor = Executors.newFixedThreadPool(16)
     private val sessions = ConcurrentHashMap<String, IncomingSession>()
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
-    private val putRouteRegex = Regex("^/transfer/([A-Za-z0-9_-]{1,64})/([A-Za-z0-9_-]{1,64})$")
-    private val cancelRouteRegex = Regex("^/transfer/([A-Za-z0-9_-]{1,64})/cancel$")
 
     fun updateDeviceName(name: String) {
-        deviceName = name.trim().take(48).ifEmpty { "LocalDrop Android" }
+        val cleaned = name.trim().take(32)
+        if (cleaned.isNotEmpty()) {
+            deviceName = cleaned
+        }
     }
 
     fun isRunning(): Boolean = running.get()
@@ -91,7 +101,10 @@ class LocalDropHttpServer(
         running.set(false)
         pendingApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
         pendingApprovals.clear()
-        sessions.values.forEach { it.cancelled.set(true) }
+        sessions.values.forEach {
+            it.cancelled.set(true)
+            cleanupSessionParts(it)
+        }
         sessions.clear()
         try {
             serverSocket?.close()
@@ -114,6 +127,14 @@ class LocalDropHttpServer(
         cleanupSessionParts(session)
         sessions.remove(sessionId)
     }
+
+    private fun discoveryJson(): JSONObject = JSONObject()
+        .put("app", LocalDropDiscovery.APP_ID)
+        .put("v", LocalDropDiscovery.PROTOCOL_VERSION)
+        .put("id", deviceId)
+        .put("name", deviceName)
+        .put("type", "mobile")
+        .put("port", port)
 
     private fun acceptLoop(socket: ServerSocket) {
         while (running.get() && !socket.isClosed) {
@@ -140,7 +161,7 @@ class LocalDropHttpServer(
 
                 // HTTP/1.1 Keep-Alive loop reuses TCP connections across requests and files.
                 while (running.get() && !sock.isClosed && served < MAX_KEEP_ALIVE_REQUESTS) {
-                    val requestLine = readLineLimited(input, 2048) ?: return
+                    val requestLine = readLineLimited(input, 4096) ?: return
                     if (requestLine.isBlank()) continue
                     val parts = requestLine.trim().split(" ")
                     if (parts.size < 2) {
@@ -149,7 +170,9 @@ class LocalDropHttpServer(
                     }
 
                     val method = parts[0].uppercase()
-                    val rawPath = parts[1].substringBefore('?')
+                    val fullTarget = parts[1]
+                    val rawPath = fullTarget.substringBefore('?')
+                    val queryParams = parseQueryParams(fullTarget.substringAfter('?', ""))
                     val httpVersion = if (parts.size >= 3) parts[2].uppercase() else "HTTP/1.1"
                     val headers = readHeaders(input) ?: run {
                         sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid headers"), keepAlive = false)
@@ -164,24 +187,28 @@ class LocalDropHttpServer(
                     }
 
                     val canContinue = when {
-                        method == "GET" && rawPath == "/info" -> handleInfo(output, keepAlive)
-                        method == "POST" && rawPath == "/transfer/request" -> {
+                        method == "GET" && rawPath == "/info" -> {
+                            sendJson(output, 200, "OK", discoveryJson(), keepAlive = keepAlive)
+                            true
+                        }
+                        method == "POST" && rawPath == "/hello" -> {
+                            handleHello(senderIp, headers, input, output, keepAlive)
+                        }
+                        method == "POST" && rawPath == "/request" -> {
                             handleTransferRequest(senderIp, headers, input, output, keepAlive)
                         }
-                        method == "PUT" && putRouteRegex.matches(rawPath) -> {
-                            val match = putRouteRegex.matchEntire(rawPath)!!
-                            val sessionId = match.groupValues[1]
-                            val fileId = match.groupValues[2]
-                            handleFileUpload(sessionId, fileId, headers, input, output, keepAlive)
+                        method == "POST" && rawPath == "/upload" -> {
+                            val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
+                            val fileId = queryParams["fileId"].orEmpty()
+                            handleFileUpload(token, fileId, headers, input, output, keepAlive)
                         }
-                        method == "POST" && cancelRouteRegex.matches(rawPath) -> {
-                            val match = cancelRouteRegex.matchEntire(rawPath)!!
-                            val sessionId = match.groupValues[1]
-                            handleCancel(sessionId, headers, output, keepAlive)
+                        method == "POST" && rawPath == "/cancel" -> {
+                            val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
+                            handleCancel(token, output, keepAlive)
                         }
                         else -> {
                             sendJson(output, 404, "Not Found", JSONObject().put("error", "Unknown endpoint"), keepAlive = keepAlive)
-                            keepAlive && !headers.containsKey("content-length")
+                            keepAlive && !headers.containsKey("content-length") && !isChunked(headers)
                         }
                     }
 
@@ -196,14 +223,51 @@ class LocalDropHttpServer(
         }
     }
 
-    private fun handleInfo(output: BufferedOutputStream, keepAlive: Boolean): Boolean {
-        val info = JSONObject()
-            .put("id", deviceId)
-            .put("name", deviceName)
-            .put("type", "phone")
-            .put("port", port)
-            .put("version", 1)
-        sendJson(output, 200, "OK", info, keepAlive = keepAlive)
+    private fun readJsonBody(
+        headers: Map<String, String>,
+        input: BufferedInputStream
+    ): JSONObject? {
+        val contentLength = headers["content-length"]?.toIntOrNull()
+        if (contentLength == null || contentLength <= 0 || contentLength > LocalDropSecurity.MAX_JSON_BODY_BYTES) {
+            return null
+        }
+        val bodyBytes = ByteArray(contentLength)
+        var readTotal = 0
+        while (readTotal < contentLength) {
+            val n = input.read(bodyBytes, readTotal, contentLength - readTotal)
+            if (n <= 0) break
+            readTotal += n
+        }
+        if (readTotal < contentLength) return null
+        return runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun handleHello(
+        senderIp: String,
+        headers: Map<String, String>,
+        input: BufferedInputStream,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        val json = readJsonBody(headers, input) ?: run {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid JSON body"), keepAlive = false)
+            return false
+        }
+        val app = json.optString("app", "")
+        val id = json.optString("id", "").trim()
+        val name = json.optString("name", "").trim()
+        val wireType = json.optString("type", "pc").trim().lowercase()
+        val peerPort = json.optInt("port", LocalDropDiscovery.HTTP_PORT).coerceIn(1024, 65535)
+
+        if (app != LocalDropDiscovery.APP_ID || id.isEmpty() || name.isEmpty()) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid hello payload"), keepAlive = keepAlive)
+            return true
+        }
+
+        if (id != deviceId && LocalDropSecurity.isValidLanIpv4(senderIp)) {
+            onHelloPeer(id, name.take(48), if (wireType == "mobile") "mobile" else "pc", senderIp, peerPort)
+        }
+        sendJson(output, 200, "OK", discoveryJson(), keepAlive = keepAlive)
         return true
     }
 
@@ -214,35 +278,19 @@ class LocalDropHttpServer(
         output: BufferedOutputStream,
         keepAlive: Boolean
     ): Boolean {
-        val contentLength = headers["content-length"]?.toIntOrNull()
-        if (contentLength == null || contentLength <= 0 || contentLength > LocalDropSecurity.MAX_JSON_BODY_BYTES) {
-            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid request body size"), keepAlive = false)
+        val json = readJsonBody(headers, input) ?: run {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid request body"), keepAlive = false)
             return false
         }
 
-        val bodyBytes = ByteArray(contentLength)
-        var readTotal = 0
-        while (readTotal < contentLength) {
-            val n = input.read(bodyBytes, readTotal, contentLength - readTotal)
-            if (n <= 0) break
-            readTotal += n
-        }
-        if (readTotal < contentLength) {
-            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Incomplete request body"), keepAlive = false)
-            return false
-        }
-
-        val json = try {
-            JSONObject(String(bodyBytes, Charsets.UTF_8))
-        } catch (_: Exception) {
-            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid JSON"), keepAlive = keepAlive)
-            return true
-        }
-
-        val senderObj = json.optJSONObject("sender")
+        val senderId = json.optString("id", "").trim().take(64).ifEmpty { "peer" }
+        val senderName = json.optString("name", "Nearby device").trim().take(48).ifEmpty { "Nearby device" }
+        val wireType = json.optString("type", "pc").trim().lowercase()
+        val senderPort = json.optInt("port", port).coerceIn(1024, 65535)
         val filesArr = json.optJSONArray("files")
-        if (senderObj == null || filesArr == null || filesArr.length() == 0 || filesArr.length() > 500) {
-            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid sender or files list"), keepAlive = keepAlive)
+
+        if (filesArr == null || filesArr.length() == 0 || filesArr.length() > 500) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid files list"), keepAlive = keepAlive)
             return true
         }
 
@@ -250,20 +298,20 @@ class LocalDropHttpServer(
         var totalSize = 0L
         for (i in 0 until filesArr.length()) {
             val f = filesArr.optJSONObject(i) ?: continue
-            val id = f.optString("id", "").trim()
+            val fileId = f.optString("fileId", "").trim()
             val rawName = f.optString("name", "").trim()
             val size = f.optLong("size", -1L)
-            if (!LocalDropSecurity.isValidId(id) || rawName.isEmpty() || size < 0) {
+            if (!LocalDropSecurity.isValidId(fileId) || rawName.isEmpty() || size < 0) {
                 sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid file metadata"), keepAlive = keepAlive)
                 return true
             }
             val safeName = LocalDropSecurity.sanitizeFileName(rawName)
             val mime = f.optString("mimeType", "application/octet-stream").take(128)
-            val cat = f.optString("category", "other").take(24)
+            val cat = f.optString("category", inferCategory(safeName, mime)).take(24)
             val folderId = f.optString("folderId", "").trim().takeIf { it.isNotEmpty() && LocalDropSecurity.isValidId(it) }
             val rawRel = f.optString("relativePath", "").trim()
             val safeRel = if (rawRel.isNotEmpty()) LocalDropSecurity.sanitizeRelativePath(rawRel).takeIf { it.isNotEmpty() } else null
-            parsedFiles[id] = IncomingFileMeta(id, safeName, size, mime, cat, folderId, safeRel)
+            parsedFiles[fileId] = IncomingFileMeta(fileId, safeName, size, mime, cat, folderId, safeRel)
             totalSize += size
         }
 
@@ -292,9 +340,7 @@ class LocalDropHttpServer(
                 output,
                 507,
                 "Insufficient Storage",
-                JSONObject()
-                    .put("accepted", false)
-                    .put("reason", "Not enough free storage on this phone"),
+                JSONObject().put("error", "Not enough free storage on this phone"),
                 keepAlive = keepAlive
             )
             return true
@@ -302,11 +348,6 @@ class LocalDropHttpServer(
 
         val requestId = LocalDropSecurity.generateId("req")
         val sessionId = LocalDropSecurity.generateId("sess")
-        val senderName = senderObj.optString("name", "Nearby device").trim().take(48)
-        val senderType = senderObj.optString("type", "desktop").take(16)
-        val senderPort = senderObj.optInt("port", port).coerceIn(1024, 65535)
-        val senderId = senderObj.optString("id", "peer").take(64)
-
         val deferred = CompletableDeferred<Pair<Boolean, String?>>()
         pendingApprovals[requestId] = PendingApproval(requestId, sessionId, deferred)
 
@@ -330,9 +371,9 @@ class LocalDropHttpServer(
                 "sender" to mapOf(
                     "id" to senderId,
                     "name" to senderName,
-                    "type" to senderType,
+                    "type" to LocalDropDiscovery.mapWireTypeToUi(wireType),
                     "port" to senderPort,
-                    "version" to 1
+                    "version" to LocalDropDiscovery.PROTOCOL_VERSION
                 ),
                 "files" to filesPayload,
                 "folders" to foldersPayload,
@@ -352,9 +393,7 @@ class LocalDropHttpServer(
                 output,
                 403,
                 "Forbidden",
-                JSONObject()
-                    .put("accepted", false)
-                    .put("reason", decision.second ?: "Declined by recipient"),
+                JSONObject().put("error", decision.second ?: "Declined by recipient"),
                 keepAlive = keepAlive
             )
             return true
@@ -369,198 +408,107 @@ class LocalDropHttpServer(
             files = parsedFiles
         )
 
-        val response = JSONObject()
-            .put("sessionId", sessionId)
-            .put("token", token)
-            .put("accepted", true)
-        sendJson(output, 200, "OK", response, keepAlive = keepAlive)
+        sendJson(output, 200, "OK", JSONObject().put("token", token), keepAlive = keepAlive)
         return true
     }
 
+    private fun findSessionByToken(providedToken: String): IncomingSession? {
+        if (providedToken.isEmpty()) return null
+        for (session in sessions.values) {
+            if (LocalDropSecurity.constantTimeEquals(session.token, providedToken)) {
+                return session
+            }
+        }
+        return null
+    }
+
     private fun handleFileUpload(
-        sessionId: String,
+        providedToken: String,
         fileId: String,
         headers: Map<String, String>,
         input: BufferedInputStream,
         output: BufferedOutputStream,
         keepAlive: Boolean
     ): Boolean {
-        val session = sessions[sessionId]
+        val session = findSessionByToken(providedToken)
         if (session == null || session.cancelled.get()) {
-            sendJson(output, 404, "Not Found", JSONObject().put("error", "Session not found"), keepAlive = false)
-            return false
-        }
-
-        val providedToken = LocalDropSecurity.extractToken(headers)
-        if (!LocalDropSecurity.constantTimeEquals(session.token, providedToken)) {
-            sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid session token"), keepAlive = false)
+            sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid or expired token"), keepAlive = false)
             return false
         }
 
         val meta = session.files[fileId]
         if (meta == null) {
-            sendJson(output, 404, "Not Found", JSONObject().put("error", "File not declared in session"), keepAlive = false)
+            sendJson(output, 404, "Not Found", JSONObject().put("error", "File not declared in request"), keepAlive = false)
             return false
         }
 
+        val chunked = isChunked(headers)
         val contentLength = headers["content-length"]?.toLongOrNull()
-        if (contentLength == null || contentLength < 0) {
-            sendJson(output, 411, "Length Required", JSONObject().put("error", "Content-Length required"), keepAlive = false)
+        if (!chunked && (contentLength == null || contentLength < 0L)) {
+            sendJson(output, 411, "Length Required", JSONObject().put("error", "Content-Length or chunked encoding required"), keepAlive = false)
             return false
         }
 
-        val contentRangeHeader = headers["content-range"]
-        val range = if (!contentRangeHeader.isNullOrBlank()) {
-            LocalDropSecurity.parseContentRange(contentRangeHeader) ?: run {
-                sendJson(output, 416, "Range Not Satisfiable", JSONObject().put("error", "Invalid Content-Range"), keepAlive = false)
-                return false
-            }
-        } else {
-            if (meta.size == 0L) {
-                LocalDropSecurity.ByteRange(0L, 0L, 0L)
-            } else {
-                LocalDropSecurity.ByteRange(0L, meta.size - 1, meta.size)
-            }
-        }
-
-        if (meta.size > 0 && range.total != meta.size) {
-            sendJson(output, 416, "Range Not Satisfiable", JSONObject().put("error", "Size mismatch"), keepAlive = false)
-            return false
-        }
-
-        val expectedChunk = if (meta.size == 0L) 0L else (range.end - range.start + 1L)
-        if (contentLength != expectedChunk) {
-            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Chunk length mismatch"), keepAlive = false)
-            return false
-        }
-
-        // Honour HTTP Expect: 100-continue so streaming desktop clients begin body send smoothly.
         if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
             output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
             output.flush()
         }
 
         val partsDir = storage.partsDir()
-        val partName = "${sessionId}_${fileId}.part"
+        val partName = "${session.sessionId}_${fileId}.part"
         val partFile = session.partFiles.getOrPut(fileId) {
             LocalDropSecurity.resolveConfinedFile(partsDir, partName)
         }
 
-        // Reject resume gap past current written bytes.
-        val existingLen = if (partFile.exists()) partFile.length() else 0L
-        if (range.start > existingLen) {
-            sendJson(
-                output,
-                409,
-                "Conflict",
-                JSONObject()
-                    .put("error", "Resume offset exceeds stored bytes")
-                    .put("writtenBytes", existingLen),
-                keepAlive = false
-            )
-            return false
-        }
-
-        val bufferSize = LocalDropSecurity.chooseStreamBufferBytes(contentLength)
+        val bufferSize = LocalDropSecurity.chooseStreamBufferBytes(contentLength ?: meta.size)
         val buffer = ByteArray(bufferSize)
-        val digest = if (range.start == 0L) MessageDigest.getInstance("SHA-256") else null
-        var remaining = contentLength
-        var writtenAt = range.start
+        val digest = MessageDigest.getInstance("SHA-256")
+        var writtenBytes = 0L
         var lastEmitNanos = 0L
         val startedAtNanos = System.nanoTime()
 
         wifiLock.acquire()
         return try {
-            val streamChunk: (writeBytes: (ByteArray, Int) -> Unit) -> Boolean = { writeBytes ->
-                var ok = true
-                while (remaining > 0L) {
-                    if (session.cancelled.get() || !running.get()) {
-                        sendJson(output, 499, "Client Closed", JSONObject().put("error", "Cancelled"), keepAlive = false)
-                        ok = false
-                        break
-                    }
-                    val toRead = minOf(remaining, buffer.size.toLong()).toInt()
-                    val n = input.read(buffer, 0, toRead)
-                    if (n <= 0) {
-                        sendJson(output, 400, "Bad Request", JSONObject().put("error", "Stream ended early"), keepAlive = false)
-                        emitProgress(sessionId, meta, "failed", writtenAt, 0.0, null, "Upload interrupted", null, null)
-                        ok = false
-                        break
-                    }
-                    // Single-pass inline SHA-256 hashing while streaming (never a second disk pass).
-                    digest?.update(buffer, 0, n)
-                    // Blocking write naturally propagates backpressure to TCP receive window.
-                    writeBytes(buffer, n)
-                    remaining -= n
-                    writtenAt += n
-                    session.lastActivityMs = System.currentTimeMillis()
-
-                    val nowNanos = System.nanoTime()
-                    // Strict monotonic throttle: at most 4 progress updates per second.
-                    if (nowNanos - lastEmitNanos >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS) {
-                        lastEmitNanos = nowNanos
-                        val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
-                        val speed = (writtenAt - range.start) / elapsedSec
-                        val eta = if (speed > 0) (meta.size - writtenAt) / speed else null
-                        emitProgress(sessionId, meta, "receiving", writtenAt, speed, eta, null, null, null)
-                    }
+            val streamOk = BufferedOutputStream(FileOutputStream(partFile, false), bufferSize).use { out ->
+                val result = if (chunked) {
+                    streamChunkedBody(input, buffer, session, meta, digest, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out, output)
+                } else {
+                    streamFixedLengthBody(input, contentLength!!, buffer, session, meta, digest, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out, output)
                 }
-                ok
+                if (result) out.flush()
+                result
             }
 
-            // Use BufferedOutputStream for sequential full writes (faster than RandomAccessFile per chunk);
-            // use RandomAccessFile only when resuming from a non-zero Range offset.
-            val completedLoop = if (range.start == 0L) {
-                BufferedOutputStream(FileOutputStream(partFile, false), bufferSize).use { out ->
-                    val ok = streamChunk { buf, count -> out.write(buf, 0, count) }
-                    if (ok) out.flush()
-                    ok
-                }
-            } else {
-                RandomAccessFile(partFile, "rw").use { raf ->
-                    raf.seek(range.start)
-                    streamChunk { buf, count -> raf.write(buf, 0, count) }
-                }
-            }
-
-            if (!completedLoop) return false
-
-            if (writtenAt >= meta.size) {
-                val saved = storage.publishPart(
-                    folderKey = saveFolderProvider(),
-                    relativePath = meta.relativePath,
-                    fileName = meta.name,
-                    mimeType = meta.mimeType,
-                    partFile = partFile
-                )
+            if (!streamOk) {
+                runCatching { partFile.delete() }
                 session.partFiles.remove(fileId)
-                val sha256Hex = digest?.digest()?.let { LocalDropSecurity.bytesToHex(it) }
-                emitProgress(sessionId, meta, "completed", meta.size, 0.0, 0.0, null, saved.displayPath, sha256Hex)
-
-                val body = JSONObject()
-                    .put("ok", true)
-                    .put("savedName", saved.displayName)
-                    .put("bytesReceived", writtenAt)
-                if (sha256Hex != null) {
-                    body.put("sha256", sha256Hex)
-                }
-                sendJson(output, 200, "OK", body, keepAlive = keepAlive)
-                true
-            } else {
-                emitProgress(sessionId, meta, "paused", writtenAt, 0.0, null, null, null, null)
-                sendJson(
-                    output,
-                    206,
-                    "Partial Content",
-                    JSONObject()
-                        .put("ok", true)
-                        .put("bytesReceived", writtenAt),
-                    keepAlive = keepAlive
-                )
-                true
+                return false
             }
+
+            val saved = storage.publishPart(
+                relativePath = meta.relativePath,
+                fileName = meta.name,
+                mimeType = meta.mimeType,
+                partFile = partFile
+            )
+            saved.fallbackLocation?.let { fallback ->
+                onSaveLocationFallback(fallback)
+            }
+            session.partFiles.remove(fileId)
+            val sha256Hex = LocalDropSecurity.bytesToHex(digest.digest())
+            emitProgress(session.sessionId, meta, "completed", writtenBytes, 0.0, 0.0, null, saved.displayPath, sha256Hex)
+
+            val body = JSONObject()
+                .put("ok", true)
+                .put("savedName", saved.displayName)
+                .put("bytesReceived", writtenBytes)
+                .put("sha256", sha256Hex)
+            sendJson(output, 200, "OK", body, keepAlive = keepAlive)
+            true
         } catch (e: Exception) {
-            emitProgress(sessionId, meta, "failed", writtenAt, 0.0, null, e.message ?: "Write failed", null, null)
+            runCatching { partFile.delete() }
+            session.partFiles.remove(fileId)
+            emitProgress(session.sessionId, meta, "failed", writtenBytes, 0.0, null, e.message ?: "Write failed", null, null)
             sendJson(output, 500, "Internal Server Error", JSONObject().put("error", "Failed to save file"), keepAlive = false)
             false
         } finally {
@@ -568,28 +516,134 @@ class LocalDropHttpServer(
         }
     }
 
-    private fun handleCancel(
+    private fun streamFixedLengthBody(
+        input: BufferedInputStream,
+        expectedBytes: Long,
+        buffer: ByteArray,
+        session: IncomingSession,
+        meta: IncomingFileMeta,
+        digest: MessageDigest,
+        startedAtNanos: Long,
+        getWritten: () -> Long,
+        setWritten: (Long) -> Unit,
+        getLastEmit: () -> Long,
+        setLastEmit: (Long) -> Unit,
+        out: BufferedOutputStream,
+        responseOut: BufferedOutputStream
+    ): Boolean {
+        var remaining = expectedBytes
+        while (remaining > 0L) {
+            if (session.cancelled.get() || !running.get()) {
+                sendJson(responseOut, 499, "Client Closed", JSONObject().put("error", "Cancelled"), keepAlive = false)
+                return false
+            }
+            val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+            val n = input.read(buffer, 0, toRead)
+            if (n <= 0) {
+                sendJson(responseOut, 400, "Bad Request", JSONObject().put("error", "Stream ended early"), keepAlive = false)
+                emitProgress(session.sessionId, meta, "failed", getWritten(), 0.0, null, "Upload interrupted", null, null)
+                return false
+            }
+            digest.update(buffer, 0, n)
+            out.write(buffer, 0, n)
+            remaining -= n
+            val nowWritten = getWritten() + n
+            setWritten(nowWritten)
+            session.lastActivityMs = System.currentTimeMillis()
+            maybeEmitProgress(session.sessionId, meta, nowWritten, startedAtNanos, getLastEmit, setLastEmit)
+        }
+        return true
+    }
+
+    private fun streamChunkedBody(
+        input: BufferedInputStream,
+        buffer: ByteArray,
+        session: IncomingSession,
+        meta: IncomingFileMeta,
+        digest: MessageDigest,
+        startedAtNanos: Long,
+        getWritten: () -> Long,
+        setWritten: (Long) -> Unit,
+        getLastEmit: () -> Long,
+        setLastEmit: (Long) -> Unit,
+        out: BufferedOutputStream,
+        responseOut: BufferedOutputStream
+    ): Boolean {
+        while (true) {
+            val sizeLine = readLineLimited(input, 128) ?: return false
+            val chunkSize = sizeLine.substringBefore(';').trim().toLongOrNull(16) ?: return false
+            if (chunkSize < 0L) return false
+            if (chunkSize == 0L) {
+                // Consume trailing headers up to the blank line.
+                while (true) {
+                    val trailer = readLineLimited(input, 1024) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                return true
+            }
+            var remaining = chunkSize
+            while (remaining > 0L) {
+                if (session.cancelled.get() || !running.get()) {
+                    sendJson(responseOut, 499, "Client Closed", JSONObject().put("error", "Cancelled"), keepAlive = false)
+                    return false
+                }
+                val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+                val n = input.read(buffer, 0, toRead)
+                if (n <= 0) return false
+                digest.update(buffer, 0, n)
+                out.write(buffer, 0, n)
+                remaining -= n
+                val nowWritten = getWritten() + n
+                setWritten(nowWritten)
+                session.lastActivityMs = System.currentTimeMillis()
+                maybeEmitProgress(session.sessionId, meta, nowWritten, startedAtNanos, getLastEmit, setLastEmit)
+            }
+            // Consume CRLF after each chunk payload.
+            consumeChunkCrlf(input)
+        }
+    }
+
+    private fun consumeChunkCrlf(input: InputStream) {
+        val b1 = input.read()
+        if (b1 == '\r'.code) {
+            input.read() // '\n'
+        }
+    }
+
+    private fun maybeEmitProgress(
         sessionId: String,
-        headers: Map<String, String>,
+        meta: IncomingFileMeta,
+        written: Long,
+        startedAtNanos: Long,
+        getLastEmit: () -> Long,
+        setLastEmit: (Long) -> Unit
+    ) {
+        val nowNanos = System.nanoTime()
+        if (nowNanos - getLastEmit() >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS) {
+            setLastEmit(nowNanos)
+            val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
+            val speed = written / elapsedSec
+            val eta = if (speed > 0 && meta.size > written) (meta.size - written) / speed else null
+            emitProgress(sessionId, meta, "receiving", written, speed, eta, null, null, null)
+        }
+    }
+
+    private fun handleCancel(
+        providedToken: String,
         output: BufferedOutputStream,
         keepAlive: Boolean
     ): Boolean {
-        val session = sessions[sessionId]
+        val session = findSessionByToken(providedToken)
         if (session == null) {
             sendJson(output, 404, "Not Found", JSONObject().put("error", "Session not found"), keepAlive = keepAlive)
             return true
         }
-        val providedToken = LocalDropSecurity.extractToken(headers)
-        if (!LocalDropSecurity.constantTimeEquals(session.token, providedToken)) {
-            sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid session token"), keepAlive = false)
-            return false
-        }
         session.cancelled.set(true)
         cleanupSessionParts(session)
         session.files.values.forEach { meta ->
-            emitProgress(sessionId, meta, "cancelled", 0L, 0.0, null, "Cancelled by sender", null, null)
+            emitProgress(session.sessionId, meta, "cancelled", 0L, 0.0, null, "Cancelled by sender", null, null)
         }
-        sessions.remove(sessionId)
+        sessions.remove(session.sessionId)
         sendJson(output, 200, "OK", JSONObject().put("ok", true), keepAlive = keepAlive)
         return true
     }
@@ -635,6 +689,35 @@ class LocalDropHttpServer(
                 "sha256" to sha256
             )
         )
+    }
+
+    private fun inferCategory(name: String, mime: String): String {
+        val lowerMime = mime.lowercase()
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when {
+            lowerMime.startsWith("video/") || ext in setOf("mp4", "mov", "mkv", "webm", "avi") -> "video"
+            lowerMime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "heic", "raw", "dng") -> "images"
+            lowerMime.contains("pdf") || lowerMime.contains("text/") || ext in setOf("pdf", "doc", "docx", "txt", "md", "csv", "xlsx", "pptx", "rtf") -> "documents"
+            else -> "other"
+        }
+    }
+
+    private fun isChunked(headers: Map<String, String>): Boolean =
+        headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+
+    private fun parseQueryParams(query: String): Map<String, String> {
+        if (query.isBlank()) return emptyMap()
+        val map = mutableMapOf<String, String>()
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            val key = if (idx >= 0) pair.substring(0, idx) else pair
+            val rawVal = if (idx >= 0) pair.substring(idx + 1) else ""
+            val decodedKey = runCatching { URLDecoder.decode(key, "UTF-8") }.getOrDefault(key)
+            val decodedVal = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal)
+            if (decodedKey.isNotEmpty()) map[decodedKey] = decodedVal
+        }
+        return map
     }
 
     private fun readHeaders(input: BufferedInputStream): Map<String, String>? {
