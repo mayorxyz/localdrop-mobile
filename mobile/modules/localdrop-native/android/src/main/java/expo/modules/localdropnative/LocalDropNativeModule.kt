@@ -160,16 +160,24 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("uploadFile") {
-            ip: String,
-            port: Int,
-            sessionId: String,
-            token: String,
-            fileId: String,
-            uriString: String,
-            fileName: String,
-            totalBytes: Double,
-            startOffset: Double ->
+        AsyncFunction("uploadFile") { params: Map<String, Any?> ->
+            val ip = params["ip"] as? String
+                ?: throw IllegalArgumentException("Missing peer IP")
+            val port = (params["port"] as? Number)?.toInt()
+                ?: throw IllegalArgumentException("Missing peer port")
+            val sessionId = params["sessionId"] as? String
+                ?: throw IllegalArgumentException("Missing session id")
+            val token = params["token"] as? String
+                ?: throw IllegalArgumentException("Missing session token")
+            val fileId = params["fileId"] as? String
+                ?: throw IllegalArgumentException("Missing file id")
+            val uriString = params["uriString"] as? String
+                ?: throw IllegalArgumentException("Missing file URI")
+            val fileName = params["fileName"] as? String
+                ?: throw IllegalArgumentException("Missing file name")
+            val totalBytes = (params["totalBytes"] as? Number)?.toLong()
+                ?: throw IllegalArgumentException("Missing file size")
+            val startOffset = (params["startOffset"] as? Number)?.toLong() ?: 0L
             withContext(Dispatchers.IO) {
                 ensureClient().uploadFile(
                     ip = ip,
@@ -179,8 +187,8 @@ class LocalDropNativeModule : Module() {
                     fileId = fileId,
                     uriString = uriString,
                     fileName = fileName,
-                    totalBytes = totalBytes.toLong(),
-                    startOffset = startOffset.toLong()
+                    totalBytes = totalBytes,
+                    startOffset = startOffset
                 )
             }
         }

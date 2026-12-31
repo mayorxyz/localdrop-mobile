@@ -95,7 +95,25 @@ jobs:
           ORG_GRADLE_PROJECT_reactNativeArchitectures: armeabi-v7a,arm64-v8a
         run: |
           chmod +x gradlew
-          ./gradlew :localdrop-native:compileReleaseKotlin assembleRelease --no-daemon --stacktrace
+          set -o pipefail
+          set +e
+          ./gradlew :localdrop-native:compileReleaseKotlin assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle-build.log
+          build_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$build_status" -ne 0 ]; then
+            echo "Gradle failed; Kotlin compiler diagnostics (lines beginning with e:):"
+            grep '^e:' gradle-build.log || true
+          fi
+          exit "$build_status"
+
+      - name: Upload Gradle build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalDrop-Gradle-Log
+          path: mobile/android/gradle-build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Verify APK, embedded JS bundle, compiled Kotlin module, and debug signature
         working-directory: mobile/android

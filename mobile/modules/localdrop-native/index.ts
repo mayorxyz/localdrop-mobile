@@ -98,17 +98,17 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     sender: Record<string, unknown>,
     files: Array<Record<string, unknown>>
   ): Promise<NativeAcceptResponse>;
-  uploadFile(
-    ip: string,
-    port: number,
-    sessionId: string,
-    token: string,
-    fileId: string,
-    uriString: string,
-    fileName: string,
-    totalBytes: number,
-    startOffset: number
-  ): Promise<boolean>;
+  uploadFile(params: {
+    ip: string;
+    port: number;
+    sessionId: string;
+    token: string;
+    fileId: string;
+    uriString: string;
+    fileName: string;
+    totalBytes: number;
+    startOffset: number;
+  }): Promise<boolean>;
   cancelSession(ip: string, port: number, sessionId: string, token: string): Promise<void>;
 }
 
@@ -149,17 +149,7 @@ export const LocalDropNativeBridge = {
     totalBytes: number;
     startOffset?: number;
   }): Promise<boolean> =>
-    LocalDropNative.uploadFile(
-      params.ip,
-      params.port,
-      params.sessionId,
-      params.token,
-      params.fileId,
-      params.uriString,
-      params.fileName,
-      params.totalBytes,
-      params.startOffset ?? 0
-    ),
+    LocalDropNative.uploadFile({ ...params, startOffset: params.startOffset ?? 0 }),
   cancelSession: (ip: string, port: number, sessionId: string, token: string): Promise<void> =>
     LocalDropNative.cancelSession(ip, port, sessionId, token),
 
