@@ -416,6 +416,7 @@ class LocalDropApps(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
         val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
+            ?: throw IOException("Unable to create PackageInstaller PendingIntent")
         session.commit(pendingIntent.intentSender)
     }
 

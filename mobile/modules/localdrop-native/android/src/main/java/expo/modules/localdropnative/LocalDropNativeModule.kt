@@ -214,7 +214,7 @@ class LocalDropNativeModule : Module() {
         }
 
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
+            override fun onReceive(context: Context, intent: Intent) {
                 scheduleNetworkRefresh(dropNonSticky = true)
             }
         }
