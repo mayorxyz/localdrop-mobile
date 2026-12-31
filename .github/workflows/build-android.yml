@@ -101,8 +101,12 @@ jobs:
           build_status=${PIPESTATUS[0]}
           set -e
           if [ "$build_status" -ne 0 ]; then
-            echo "Gradle failed; Kotlin compiler diagnostics (lines beginning with e:):"
-            grep '^e:' gradle-build.log || true
+            CLEAN_LOG="$(sed -r 's/\x1B\[[0-9;]*[mK]//g' gradle-build.log)"
+            echo "$CLEAN_LOG" > gradle-build-clean.log
+            echo "Gradle failed; Kotlin compiler diagnostics:"
+            echo "$CLEAN_LOG" | grep -E '(^|[[:space:]])e: ' || true
+            echo "Gradle failure details:"
+            echo "$CLEAN_LOG" | grep -n -B 30 -A 20 -E 'What went wrong|FAILED|Execution failed|Caused by:|error:' | tail -150 || true
           fi
           exit "$build_status"
 
