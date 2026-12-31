@@ -9,7 +9,8 @@
     "prebuild": "expo prebuild --platform android",
     "typecheck": "tsc --noEmit",
     "build:apk:dev": "eas build --profile development --platform android",
-    "build:apk:preview": "eas build --profile preview --platform android"
+    "build:apk:preview": "eas build --profile preview --platform android",
+    "ios": "expo run:ios"
   },
   "dependencies": {
     "@expo-google-fonts/outfit": "^0.2.3",
