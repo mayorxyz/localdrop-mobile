@@ -11,6 +11,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="index" options={{ title: 'Transfers' }} />
       <Tabs.Screen name="devices" options={{ title: 'Devices' }} />
       <Tabs.Screen name="send" options={{ title: 'Send' }} />
+      <Tabs.Screen name="stream" options={{ title: 'Stream' }} />
       <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
     </Tabs>
   );
