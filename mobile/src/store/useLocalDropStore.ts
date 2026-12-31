@@ -1,3 +1,4 @@
+import { AppState, AppStateStatus } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import { create } from 'zustand';
 import {
@@ -6,6 +7,11 @@ import {
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
 } from 'localdrop-native';
+import {
+  checkRequiredAndroidPermissions,
+  requestRequiredAndroidPermissions,
+  RequiredPermissionsState,
+} from '../services/permissions';
 import {
   classifyFileCategory,
   DeviceInfo,
@@ -16,6 +22,7 @@ import {
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
   sanitizeFileName,
+  TRANSFER_TOKEN_EXPIRY_MS,
   TransferRecord,
 } from '../shared/protocol';
 import {
@@ -23,16 +30,20 @@ import {
   cancelNativeSession,
   fetchPeerInfoByIp,
   getNativeIdentityAndStorage,
+  getNativeDiscoveryStatus,
   getNativeLocalIps,
   getNativeSaveLocation,
+  getRemoteUploadStatus,
   openStreamInExternalPlayer,
   requestTransferToPeer,
   resetNativeSaveFolder,
   respondToIncomingRequest,
   respondToIncomingStreamRequest,
+  restartPeerDiscovery,
   sendHelloToPeer,
   setNativeCustomSaveFolder,
   setNativeSaveFolder,
+  setTransferForegroundState,
   startLocalServer,
   startNativeStream,
   startPeerDiscovery,
@@ -43,6 +54,273 @@ import {
   updateServerDeviceName,
   uploadFilesForSession,
 } from '../services/transport';
+
+const resumingTransferIds = new Set<string>();
+const lastResumeAttemptMs = new Map<string, number>();
+
+function syncForegroundTransferNotice(transfers: TransferRecord[]): void {
+  const hasActive = transfers.some(
+    (t) => t.status === 'sending' || t.status === 'receiving' || t.status === 'queued'
+  );
+  if (hasActive) {
+    void setTransferForegroundState(
+      true,
+      'LocalDrop transfer',
+      'Transferring files on local network'
+    );
+    return;
+  }
+  const hasPaused = transfers.some((t) => t.status === 'paused');
+  if (hasPaused) {
+    void setTransferForegroundState(true, 'LocalDrop transfer', 'Waiting for connection');
+    return;
+  }
+  void setTransferForegroundState(false, 'LocalDrop transfer', 'Idle');
+}
+
+async function runUploadBatch(
+  recordId: string,
+  peer: DeviceInfo,
+  sessionId: string,
+  token: string,
+  resumeOffsets?: Record<string, number>
+): Promise<void> {
+  const state = useLocalDropStore.getState();
+  const record = state.transfers.find((t) => t.id === recordId);
+  if (!record || record.status === 'cancelled') return;
+
+  const statusMap = state.fileStatusBySession[sessionId] ?? {};
+  // Completed files are never resent.
+  const pendingFiles = record.files.filter((f) => statusMap[f.id] !== 'completed');
+  if (pendingFiles.length === 0) {
+    useLocalDropStore.setState((prev) => {
+      const nextTransfers = prev.transfers.map((t) =>
+        t.id === recordId
+          ? {
+              ...t,
+              status: 'completed' as const,
+              transferredBytes: t.totalBytes,
+              speedBytesPerSec: 0,
+              etaSeconds: 0,
+              errorMessage: undefined,
+              disconnectedAtMs: undefined,
+            }
+          : t
+      );
+      syncForegroundTransferNotice(nextTransfers);
+      return { transfers: nextTransfers };
+    });
+    return;
+  }
+
+  try {
+    const result = await uploadFilesForSession(
+      { peer, files: pendingFiles, resumeOffsets },
+      { accepted: true, sessionId, token }
+    );
+
+    useLocalDropStore.setState((prev) => {
+      const nextTransfers = prev.transfers.map((t) => {
+        if (t.id !== recordId) return t;
+        if (t.status === 'cancelled' || t.status === 'completed') return t;
+        if (result.status === 'paused') {
+          return {
+            ...t,
+            status: 'paused' as const,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            disconnectedAtMs: t.disconnectedAtMs ?? Date.now(),
+            errorMessage: result.reason ?? 'Waiting for connection',
+          };
+        }
+        if (result.status === 'failed') {
+          return {
+            ...t,
+            status: 'failed' as const,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            errorMessage: result.reason ?? 'Transfer failed',
+          };
+        }
+        if (result.status === 'cancelled') {
+          return {
+            ...t,
+            status: 'cancelled' as const,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+          };
+        }
+        return {
+          ...t,
+          status: 'completed' as const,
+          transferredBytes: t.totalBytes,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          errorMessage: undefined,
+          disconnectedAtMs: undefined,
+        };
+      });
+      syncForegroundTransferNotice(nextTransfers);
+      return { transfers: nextTransfers };
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : 'Waiting for connection';
+    useLocalDropStore.setState((prev) => {
+      const nextTransfers = prev.transfers.map((t) =>
+        t.id === recordId && t.status !== 'cancelled' && t.status !== 'completed'
+          ? {
+              ...t,
+              status: 'paused' as const,
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              disconnectedAtMs: t.disconnectedAtMs ?? Date.now(),
+              errorMessage: msg,
+            }
+          : t
+      );
+      syncForegroundTransferNotice(nextTransfers);
+      return { transfers: nextTransfers };
+    });
+  }
+}
+
+async function resumePausedTransfer(recordId: string, discoveredPeer: DeviceInfo): Promise<void> {
+  if (resumingTransferIds.has(recordId)) return;
+  const now = Date.now();
+  if (now - (lastResumeAttemptMs.get(recordId) ?? 0) < 2_500) return;
+
+  const initialState = useLocalDropStore.getState();
+  const record = initialState.transfers.find((t) => t.id === recordId);
+  if (!record || record.direction !== 'sent' || record.status !== 'paused' || !record.token) {
+    return;
+  }
+
+  const disconnectedAt = record.disconnectedAtMs ?? now;
+  if (now - disconnectedAt >= TRANSFER_TOKEN_EXPIRY_MS) {
+    useLocalDropStore.setState((prev) => {
+      const nextTransfers = prev.transfers.map((t) =>
+        t.id === recordId
+          ? {
+              ...t,
+              status: 'failed' as const,
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              errorMessage: 'Connection timed out after 10 minutes',
+            }
+          : t
+      );
+      syncForegroundTransferNotice(nextTransfers);
+      return { transfers: nextTransfers };
+    });
+    return;
+  }
+
+  resumingTransferIds.add(recordId);
+  lastResumeAttemptMs.set(recordId, now);
+
+  try {
+    const sessionId = record.sessionId;
+    const token = record.token;
+    const statusMap = { ...(useLocalDropStore.getState().fileStatusBySession[sessionId] ?? {}) };
+    const progressMap = { ...(useLocalDropStore.getState().fileProgressBySession[sessionId] ?? {}) };
+    const resumeOffsets: Record<string, number> = {};
+
+    for (const file of record.files) {
+      if (statusMap[file.id] === 'completed') {
+        progressMap[file.id] = file.size;
+        continue;
+      }
+
+      const probe = await getRemoteUploadStatus(
+        discoveredPeer.ip,
+        discoveredPeer.port,
+        token,
+        file.id
+      );
+
+      if (probe.expired) {
+        useLocalDropStore.setState((prev) => {
+          const nextTransfers = prev.transfers.map((t) =>
+            t.id === recordId
+              ? {
+                  ...t,
+                  peer: discoveredPeer,
+                  status: 'failed' as const,
+                  speedBytesPerSec: 0,
+                  etaSeconds: null,
+                  errorMessage: probe.reason ?? 'Transfer expired',
+                }
+              : t
+          );
+          syncForegroundTransferNotice(nextTransfers);
+          return { transfers: nextTransfers };
+        });
+        return;
+      }
+
+      if (!probe.reachable) {
+        return;
+      }
+
+      if (probe.completed || (file.size > 0 && probe.received >= file.size)) {
+        statusMap[file.id] = 'completed';
+        progressMap[file.id] = file.size;
+      } else {
+        const safeOffset = Math.min(file.size, Math.max(0, Math.floor(probe.received)));
+        resumeOffsets[file.id] = safeOffset;
+        progressMap[file.id] = safeOffset;
+        statusMap[file.id] = 'sending';
+      }
+    }
+
+    const totalTransferred = Object.values(progressMap).reduce((sum, v) => sum + v, 0);
+    const remainingFiles = record.files.filter((f) => statusMap[f.id] !== 'completed');
+
+    useLocalDropStore.setState((prev) => {
+      const nextTransfers = prev.transfers.map((t) => {
+        if (t.id !== recordId || t.status === 'cancelled') return t;
+        if (remainingFiles.length === 0) {
+          return {
+            ...t,
+            peer: discoveredPeer,
+            status: 'completed' as const,
+            transferredBytes: t.totalBytes,
+            speedBytesPerSec: 0,
+            etaSeconds: 0,
+            errorMessage: undefined,
+            disconnectedAtMs: undefined,
+          };
+        }
+        return {
+          ...t,
+          peer: discoveredPeer,
+          status: 'sending' as const,
+          transferredBytes: Math.min(t.totalBytes, totalTransferred),
+          errorMessage: undefined,
+          disconnectedAtMs: undefined,
+        };
+      });
+      syncForegroundTransferNotice(nextTransfers);
+      return {
+        transfers: nextTransfers,
+        fileProgressBySession: {
+          ...prev.fileProgressBySession,
+          [sessionId]: progressMap,
+        },
+        fileStatusBySession: {
+          ...prev.fileStatusBySession,
+          [sessionId]: statusMap,
+        },
+      };
+    });
+
+    if (remainingFiles.length > 0) {
+      await runUploadBatch(recordId, discoveredPeer, sessionId, token, resumeOffsets);
+    }
+  } finally {
+    resumingTransferIds.delete(recordId);
+  }
+}
 
 export type TimelineFilter =
   | 'all'
@@ -133,6 +411,10 @@ interface LocalDropStore {
   freeStorageBytes: number | null;
   serverRunning: boolean;
   discovering: boolean;
+  multicastLockHeld: boolean;
+  permissionsState: RequiredPermissionsState;
+  permissionsPromptOpen: boolean;
+  hasShownPermissionsPrompt: boolean;
   saveFolderId: string;
   saveLocation: NativeSaveLocation;
   saveLocationNotice: string | null;
@@ -158,7 +440,11 @@ interface LocalDropStore {
   initNative: () => Promise<() => void>;
   shutdownNative: () => Promise<void>;
   refreshDiscovery: () => Promise<void>;
+  restartDiscoveryOnResume: () => Promise<void>;
   refreshLocalIps: () => Promise<string[]>;
+  setPermissionsPromptOpen: (open: boolean) => void;
+  refreshPermissions: (openPromptIfMissing?: boolean) => Promise<RequiredPermissionsState>;
+  requestAndroidPermissions: () => Promise<RequiredPermissionsState>;
   refreshSaveLocation: () => Promise<void>;
   chooseCustomSaveFolder: () => Promise<{ ok: boolean; canceled?: boolean; error?: string }>;
   resetSaveLocation: () => Promise<void>;
@@ -207,6 +493,10 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   freeStorageBytes: null,
   serverRunning: false,
   discovering: false,
+  multicastLockHeld: false,
+  permissionsState: { allGranted: true, anyBlockedPermanently: false, items: [] },
+  permissionsPromptOpen: false,
+  hasShownPermissionsPrompt: false,
   saveFolderId: 'downloads',
   saveLocation: DEFAULT_SAVE_LOCATION,
   saveLocationNotice: null,
@@ -252,6 +542,18 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             selectedPeerId: state.selectedPeerId ?? merged.id,
           };
         });
+
+        // Match paused outgoing transfers by device ID (IP may have changed) and auto-resume.
+        const pausedMatches = get().transfers.filter(
+          (t) =>
+            t.direction === 'sent' &&
+            t.status === 'paused' &&
+            t.peer.id === peer.id &&
+            Boolean(t.token)
+        );
+        for (const match of pausedMatches) {
+          void resumePausedTransfer(match.id, peer);
+        }
       },
       onPeerLost: ({ id }) => {
         set((state) => {
@@ -365,6 +667,11 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
 
           const updated = [...state.transfers];
           const current = updated[existingIdx];
+          // Preserve terminal cancelled/failed states if user cancelled or session expired.
+          if (current.status === 'cancelled' && event.status !== 'completed') {
+            return state;
+          }
+
           const statuses = Object.values(nextStatuses);
           const expectedFiles = Math.max(1, current.files.length);
           const completedCount = statuses.filter((s) => s === 'completed').length;
@@ -391,13 +698,26 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
               : current.status
             : event.status;
 
+          const isNowPaused = overallStatus === 'paused';
+          const isNowActive = overallStatus === 'sending' || overallStatus === 'receiving';
           updated[existingIdx] = {
             ...current,
             status: overallStatus,
             transferredBytes: Math.min(current.totalBytes, sessionTotalTransferred),
-            speedBytesPerSec: overallStatus === 'completed' ? 0 : event.speedBytesPerSec,
-            etaSeconds: overallStatus === 'completed' ? 0 : event.etaSeconds,
-            errorMessage: event.errorMessage ?? current.errorMessage,
+            speedBytesPerSec:
+              overallStatus === 'completed' || isNowPaused ? 0 : event.speedBytesPerSec,
+            etaSeconds:
+              overallStatus === 'completed' ? 0 : isNowPaused ? null : event.etaSeconds,
+            disconnectedAtMs: isNowPaused
+              ? current.disconnectedAtMs ?? Date.now()
+              : isNowActive || overallStatus === 'completed'
+              ? undefined
+              : current.disconnectedAtMs,
+            errorMessage: isNowPaused
+              ? event.errorMessage ?? 'Waiting for connection'
+              : isNowActive || overallStatus === 'completed'
+              ? undefined
+              : event.errorMessage ?? current.errorMessage,
             savedPath: event.savedPath ?? current.savedPath,
             verifiedSha256: event.sha256 ? true : current.verifiedSha256,
             speedHistory: [
@@ -405,6 +725,10 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
               { label: nowTimeLabel(), mbps },
             ],
           };
+
+          if (overallStatus !== current.status) {
+            syncForegroundTransferNotice(updated);
+          }
 
           return {
             transfers: updated,
@@ -420,6 +744,29 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         });
       },
     });
+
+    const expiryTimer = setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      set((state) => {
+        const nextTransfers = state.transfers.map((t) => {
+          if (t.status !== 'paused') return t;
+          const disconnectedAt = t.disconnectedAtMs ?? now;
+          if (now - disconnectedAt < TRANSFER_TOKEN_EXPIRY_MS) return t;
+          changed = true;
+          return {
+            ...t,
+            status: 'failed' as const,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            errorMessage: 'Connection timed out after 10 minutes',
+          };
+        });
+        if (!changed) return state;
+        syncForegroundTransferNotice(nextTransfers);
+        return { transfers: nextTransfers };
+      });
+    }, 15_000);
 
     try {
       const { deviceId, deviceName, freeStorageBytes, localIps, saveLocation } =
@@ -461,31 +808,89 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       });
 
       const discOk = await startPeerDiscovery(get().localPort, activeName);
-      set({ discovering: discOk });
+      const discStatus = await getNativeDiscoveryStatus().catch(() => null);
+      set({
+        discovering: discOk,
+        multicastLockHeld: discStatus?.multicastLockHeld ?? discOk,
+      });
     } catch (e) {
       set({
         serverRunning: false,
         discovering: false,
+        multicastLockHeld: false,
         statusBanner: e instanceof Error ? e.message : 'Failed to start local services',
         statusBannerTone: 'warning',
       });
     }
 
-    return unsubscribe;
+    void get().refreshPermissions(true);
+
+    let lastAppState: AppStateStatus = AppState.currentState;
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      const wasBackground = lastAppState === 'background' || lastAppState === 'inactive';
+      lastAppState = nextState;
+      if (nextState === 'active' && wasBackground) {
+        void get().restartDiscoveryOnResume();
+        void get().refreshPermissions(false);
+      }
+    });
+
+    return () => {
+      clearInterval(expiryTimer);
+      appStateSub.remove();
+      unsubscribe();
+    };
   },
 
   shutdownNative: async () => {
     await stopPeerDiscovery();
     await stopLocalServer();
-    set({ serverRunning: false, discovering: false });
+    set({ serverRunning: false, discovering: false, multicastLockHeld: false });
   },
 
   refreshDiscovery: async () => {
-    const ips = await getNativeLocalIps();
-    if (ips.length > 0) {
-      set({ localIps: ips, localIp: ips[0] });
+    try {
+      const status = await restartPeerDiscovery();
+      const nextIps =
+        status.localIps && status.localIps.length > 0
+          ? status.localIps
+          : status.localIp && status.localIp !== '0.0.0.0'
+          ? [status.localIp]
+          : [];
+      set((state) => ({
+        discovering: status.discovering,
+        multicastLockHeld: status.multicastLockHeld,
+        localIps: nextIps.length > 0 ? nextIps : state.localIps,
+        localIp: nextIps[0] ?? state.localIp,
+      }));
+      await announcePeerNow().catch(() => undefined);
+    } catch {
+      const ips = await getNativeLocalIps();
+      if (ips.length > 0) {
+        set({ localIps: ips, localIp: ips[0] });
+      }
+      await announcePeerNow().catch(() => undefined);
     }
-    await announcePeerNow();
+  },
+
+  restartDiscoveryOnResume: async () => {
+    try {
+      const status = await restartPeerDiscovery();
+      const nextIps =
+        status.localIps && status.localIps.length > 0
+          ? status.localIps
+          : status.localIp && status.localIp !== '0.0.0.0'
+          ? [status.localIp]
+          : [];
+      set((state) => ({
+        discovering: status.discovering,
+        multicastLockHeld: status.multicastLockHeld,
+        localIps: nextIps.length > 0 ? nextIps : state.localIps,
+        localIp: nextIps[0] ?? state.localIp,
+      }));
+    } catch {
+      await get().refreshLocalIps();
+    }
   },
 
   refreshLocalIps: async () => {
@@ -496,6 +901,36 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     }
     const fallback = get().localIp;
     return fallback && fallback !== '0.0.0.0' ? [fallback] : [];
+  },
+
+  setPermissionsPromptOpen: (open) => set({ permissionsPromptOpen: open }),
+
+  refreshPermissions: async (openPromptIfMissing = false) => {
+    const nextState = await checkRequiredAndroidPermissions();
+    const shouldPrompt =
+      openPromptIfMissing && !nextState.allGranted && !get().hasShownPermissionsPrompt;
+    set((state) => ({
+      permissionsState: nextState,
+      ...(shouldPrompt
+        ? { permissionsPromptOpen: true, hasShownPermissionsPrompt: true }
+        : {}),
+      ...(nextState.allGranted && state.permissionsPromptOpen
+        ? { permissionsPromptOpen: false }
+        : {}),
+    }));
+    return nextState;
+  },
+
+  requestAndroidPermissions: async () => {
+    const nextState = await requestRequiredAndroidPermissions();
+    set({
+      permissionsState: nextState,
+      hasShownPermissionsPrompt: true,
+    });
+    if (nextState.allGranted) {
+      void get().restartDiscoveryOnResume();
+    }
+    return nextState;
   },
 
   refreshSaveLocation: async () => {
@@ -918,16 +1353,13 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
 
       // Upload in the background so the user immediately sees live progress on
       // the Transfers tab instead of waiting on the Send screen.
-      void uploadFilesForSession({ peer, files: selectedFiles }, response).catch((e) => {
-        const msg = e instanceof Error ? e.message : 'Transfer failed';
-        set((state) => ({
-          transfers: state.transfers.map((t) =>
-            t.id === placeholderSession && t.status !== 'cancelled' && t.status !== 'completed'
-              ? { ...t, status: 'failed', errorMessage: msg }
-              : t
-          ),
-        }));
-      });
+      syncForegroundTransferNotice(get().transfers);
+      void runUploadBatch(
+        placeholderSession,
+        peer,
+        resolvedSessionId,
+        response.token
+      );
       return { ok: true };
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Transfer failed';
@@ -936,6 +1368,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           t.id === placeholderSession ? { ...t, status: 'failed', errorMessage: msg } : t
         ),
       }));
+      syncForegroundTransferNotice(get().transfers);
       return { ok: false, error: msg };
     }
   },
@@ -1033,14 +1466,21 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   cancelTransfer: async (transferId) => {
     const target = get().transfers.find((t) => t.id === transferId);
     if (!target) return;
-    await cancelNativeSession(target.peer, target.sessionId, target.token);
     set((state) => ({
       transfers: state.transfers.map((t) =>
         t.id === transferId
-          ? { ...t, status: 'cancelled', speedBytesPerSec: 0, etaSeconds: null }
+          ? {
+              ...t,
+              status: 'cancelled',
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              disconnectedAtMs: undefined,
+            }
           : t
       ),
     }));
+    syncForegroundTransferNotice(get().transfers);
+    await cancelNativeSession(target.peer, target.sessionId, target.token).catch(() => undefined);
   },
 
   retryTransfer: async (transferId) => {
@@ -1049,7 +1489,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     set((state) => ({
       transfers: state.transfers.map((t) =>
         t.id === transferId
-          ? { ...t, status: 'queued', errorMessage: undefined }
+          ? { ...t, status: 'queued', errorMessage: undefined, disconnectedAtMs: undefined }
           : t
       ),
     }));
@@ -1088,23 +1528,18 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
                 status: 'sending',
                 transferredBytes: 0,
                 errorMessage: undefined,
+                disconnectedAtMs: undefined,
               }
             : t
         ),
       }));
-      void uploadFilesForSession(
-        { peer: retryTarget.peer, files: retryTarget.files },
-        response
-      ).catch((e) => {
-        const msg = e instanceof Error ? e.message : 'Retry failed';
-        set((state) => ({
-          transfers: state.transfers.map((t) =>
-            t.id === transferId && t.status !== 'cancelled' && t.status !== 'completed'
-              ? { ...t, status: 'failed', errorMessage: msg }
-              : t
-          ),
-        }));
-      });
+      syncForegroundTransferNotice(get().transfers);
+      void runUploadBatch(
+        transferId,
+        retryTarget.peer,
+        resolvedSessionId,
+        response.token
+      );
     } catch (e) {
       set((state) => ({
         transfers: state.transfers.map((t) =>
@@ -1113,6 +1548,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             : t
         ),
       }));
+      syncForegroundTransferNotice(get().transfers);
     }
   },
 

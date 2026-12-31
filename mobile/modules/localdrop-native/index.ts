@@ -7,6 +7,13 @@ export interface NativeServerState {
   port: number;
 }
 
+export interface NativeDiscoveryStatus {
+  discovering: boolean;
+  multicastLockHeld: boolean;
+  localIp: string;
+  localIps: string[];
+}
+
 export interface NativeSaveLocation {
   mode: 'default' | 'saf';
   label: string;
@@ -80,6 +87,21 @@ export interface NativeAcceptResponse {
   sessionId: string;
   token: string;
   reason?: string;
+}
+
+export interface NativeUploadStatusResult {
+  reachable: boolean;
+  expired: boolean;
+  received: number;
+  completed: boolean;
+  size: number;
+  reason?: string | null;
+}
+
+export interface NativeUploadResult {
+  status: 'completed' | 'paused' | 'cancelled' | 'failed';
+  bytesTransferred: number;
+  reason?: string | null;
 }
 
 export interface NativeIncomingStreamRequest {
@@ -157,6 +179,8 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
   stopServer(): Promise<void>;
   startDiscovery(port: number, deviceName: string): Promise<boolean>;
   stopDiscovery(): Promise<void>;
+  restartDiscovery(): Promise<NativeDiscoveryStatus>;
+  getDiscoveryStatus(): Promise<NativeDiscoveryStatus>;
   announceNow(): Promise<void>;
   updateDeviceName(name: string): Promise<string>;
   setSaveFolder(folder: string): Promise<NativeSaveLocation>;
@@ -169,6 +193,13 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     sender: Record<string, unknown>,
     files: Array<Record<string, unknown>>
   ): Promise<NativeAcceptResponse>;
+  getUploadStatus(
+    ip: string,
+    port: number,
+    token: string,
+    fileId: string
+  ): Promise<NativeUploadStatusResult>;
+  setTransferForegroundState(active: boolean, title: string, text: string): Promise<void>;
   uploadFile(params: {
     ip: string;
     port: number;
@@ -179,7 +210,7 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     fileName: string;
     totalBytes: number;
     startOffset: number;
-  }): Promise<boolean>;
+  }): Promise<NativeUploadResult>;
   cancelSession(ip: string, port: number, sessionId: string, token: string): Promise<void>;
   startStream(params: {
     ip: string;
@@ -213,6 +244,8 @@ export const LocalDropNativeBridge = {
   startDiscovery: (port: number, deviceName: string): Promise<boolean> =>
     LocalDropNative.startDiscovery(port, deviceName),
   stopDiscovery: (): Promise<void> => LocalDropNative.stopDiscovery(),
+  restartDiscovery: (): Promise<NativeDiscoveryStatus> => LocalDropNative.restartDiscovery(),
+  getDiscoveryStatus: (): Promise<NativeDiscoveryStatus> => LocalDropNative.getDiscoveryStatus(),
   announceNow: (): Promise<void> => LocalDropNative.announceNow(),
   updateDeviceName: (name: string): Promise<string> => LocalDropNative.updateDeviceName(name),
   setSaveFolder: (folder: string): Promise<NativeSaveLocation> =>
@@ -230,6 +263,18 @@ export const LocalDropNativeBridge = {
     files: Array<Record<string, unknown>>
   ): Promise<NativeAcceptResponse> =>
     LocalDropNative.requestTransfer(ip, port, sender, files),
+  getUploadStatus: (
+    ip: string,
+    port: number,
+    token: string,
+    fileId: string
+  ): Promise<NativeUploadStatusResult> =>
+    LocalDropNative.getUploadStatus(ip, port, token, fileId),
+  setTransferForegroundState: (
+    active: boolean,
+    title = 'LocalDrop transfer',
+    text = 'Waiting for connection'
+  ): Promise<void> => LocalDropNative.setTransferForegroundState(active, title, text),
   uploadFile: (params: {
     ip: string;
     port: number;
@@ -240,7 +285,7 @@ export const LocalDropNativeBridge = {
     fileName: string;
     totalBytes: number;
     startOffset?: number;
-  }): Promise<boolean> =>
+  }): Promise<NativeUploadResult> =>
     LocalDropNative.uploadFile({ ...params, startOffset: params.startOffset ?? 0 }),
   cancelSession: (ip: string, port: number, sessionId: string, token: string): Promise<void> =>
     LocalDropNative.cancelSession(ip, port, sessionId, token),

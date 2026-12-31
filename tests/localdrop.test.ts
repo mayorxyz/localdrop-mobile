@@ -47,9 +47,11 @@ import {
   STREAM_REQUEST_TIMEOUT_MS,
   StreamRequestSchema,
   StreamStopSchema,
+  TRANSFER_TOKEN_EXPIRY_MS,
   TransferAcceptResponseSchema,
   TransferRequestSchema,
   TransferStatusSchema,
+  UploadStatusResponseSchema,
 } from '../src/shared/protocol';
 import { DiscoveryRegistry } from '../src/services/discoveryRegistry';
 
@@ -857,4 +859,446 @@ describe('LocalDrop media streaming protocol, Range seeking, and security', () =
     }
   });
 });
+
+describe('LocalDrop pause and auto-resume (.part, /upload-status, offset, 10-min expiry)', () => {
+  it('preserves .part on disconnect, matches rediscovered peer by id across IP/port change, verifies final size, skips completed files, and deletes .part on cancel or expiry', async () => {
+    assert.equal(TRANSFER_TOKEN_EXPIRY_MS, 10 * 60 * 1000);
+    assert.equal(
+      UploadStatusResponseSchema.safeParse({ received: 4096, completed: false, size: 10000 }).success,
+      true
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localdrop-resume-test-'));
+    const partsDir = path.join(tmpDir, '.parts');
+    const outDir = path.join(tmpDir, 'out');
+    fs.mkdirSync(partsDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+
+    let nowMs = 1_000_000;
+    type FileEntry = { name: string; size: number; partPath: string; completed: boolean };
+    type SessionEntry = {
+      token: string;
+      files: Map<string, FileEntry>;
+      disconnectedAtMs: number | null;
+      lastActivityMs: number;
+      cancelled: boolean;
+      expired: boolean;
+    };
+    const sessions = new Map<string, SessionEntry>();
+
+    const cleanupParts = (sess: SessionEntry) => {
+      for (const f of sess.files.values()) {
+        if (fs.existsSync(f.partPath)) fs.rmSync(f.partPath, { force: true });
+      }
+    };
+
+    const sweepExpired = () => {
+      for (const [tok, sess] of sessions.entries()) {
+        if (sess.cancelled || sess.expired) continue;
+        const ref = sess.disconnectedAtMs ?? sess.lastActivityMs;
+        if (nowMs - ref >= TRANSFER_TOKEN_EXPIRY_MS) {
+          sess.expired = true;
+          cleanupParts(sess);
+          sessions.delete(tok);
+        }
+      }
+    };
+
+    const createReceiverHandler = (): http.RequestListener => async (req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && parsed.pathname === '/request') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          files: Array<{ fileId: string; name: string; size: number }>;
+        };
+        const token = crypto.randomBytes(16).toString('hex');
+        const files = new Map<string, FileEntry>();
+        for (const f of body.files) {
+          files.set(f.fileId, {
+            name: f.name,
+            size: f.size,
+            partPath: path.join(partsDir, `${token}_${f.fileId}.part`),
+            completed: false,
+          });
+        }
+        sessions.set(token, {
+          token,
+          files,
+          disconnectedAtMs: null,
+          lastActivityMs: nowMs,
+          cancelled: false,
+          expired: false,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token }));
+        return;
+      }
+
+      if (req.method === 'GET' && parsed.pathname === '/upload-status') {
+        sweepExpired();
+        const token = parsed.searchParams.get('token') ?? '';
+        const fileId = parsed.searchParams.get('fileId') ?? '';
+        const sess = sessions.get(token);
+        if (!sess || sess.cancelled || sess.expired) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Expired or cancelled' }));
+          return;
+        }
+        const meta = sess.files.get(fileId);
+        if (!meta) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const received = meta.completed
+          ? meta.size
+          : fs.existsSync(meta.partPath)
+          ? Math.min(fs.statSync(meta.partPath).size, meta.size)
+          : 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ received, completed: meta.completed, size: meta.size }));
+        return;
+      }
+
+      if (req.method === 'POST' && parsed.pathname === '/upload') {
+        sweepExpired();
+        const token = parsed.searchParams.get('token') ?? '';
+        const fileId = parsed.searchParams.get('fileId') ?? '';
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        const sess = sessions.get(token);
+        if (!sess || sess.cancelled || sess.expired) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const meta = sess.files.get(fileId);
+        if (!meta) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        if (meta.completed) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, alreadyCompleted: true }));
+          return;
+        }
+
+        const existingLen = fs.existsSync(meta.partPath) ? fs.statSync(meta.partPath).size : 0;
+        if (offset > existingLen) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ received: existingLen }));
+          return;
+        }
+
+        const outStream = fs.createWriteStream(meta.partPath, { flags: offset > 0 ? 'a' : 'w' });
+        let interrupted = false;
+        await new Promise<void>((resolve) => {
+          req.on('data', (chunk: Buffer) => {
+            outStream.write(chunk);
+          });
+          req.on('aborted', () => {
+            interrupted = true;
+            outStream.end(() => resolve());
+          });
+          req.on('end', () => {
+            outStream.end(() => resolve());
+          });
+        });
+
+        const partSize = fs.existsSync(meta.partPath) ? fs.statSync(meta.partPath).size : 0;
+        if (interrupted || partSize !== meta.size) {
+          // Do NOT publish/rename or delete .part; pause with Waiting for connection.
+          sess.disconnectedAtMs = nowMs;
+          if (!res.writableEnded) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Waiting for connection', received: partSize }));
+          }
+          return;
+        }
+
+        // Verify final size before publishing/renaming.
+        const dest = resolveUniqueSync(outDir, meta.name);
+        fs.renameSync(meta.partPath, dest);
+        meta.completed = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, savedName: path.basename(dest), bytesReceived: partSize }));
+        return;
+      }
+
+      if (req.method === 'POST' && parsed.pathname === '/cancel') {
+        const token = parsed.searchParams.get('token') ?? '';
+        const sess = sessions.get(token);
+        if (sess) {
+          sess.cancelled = true;
+          cleanupParts(sess);
+          sessions.delete(token);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    };
+
+    const server1 = http.createServer(createReceiverHandler());
+    // Simulate receiver binding to a new port/IP after Wi-Fi reconnect
+    const server2 = http.createServer(createReceiverHandler());
+    await new Promise<void>((r) => server1.listen(0, '127.0.0.1', r));
+    await new Promise<void>((r) => server2.listen(0, '127.0.0.1', r));
+    const port1 = (server1.address() as { port: number }).port;
+    const port2 = (server2.address() as { port: number }).port;
+
+    try {
+      const registry = new DiscoveryRegistry('sender-id', PEER_TIMEOUT_MS);
+      // Initial discovery at old IP 192.168.1.50 (routed in test to port1)
+      const disc1 = registry.processAnnouncement(
+        buildLocalDropAnnouncement({ id: 'receiver-uuid', name: 'Pixel 9', type: 'mobile' }),
+        '192.168.1.50',
+        1000
+      );
+      assert.equal(disc1.peer?.id, 'receiver-uuid');
+
+      const file1 = Buffer.from('small-already-completed-file');
+      const file2 = crypto.randomBytes(256 * 1024);
+      const file3 = Buffer.from('never-completed-cancel-me');
+
+      const reqRes = await fetch(`http://127.0.0.1:${port1}/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sender-id',
+          name: 'Office PC',
+          files: [
+            { fileId: 'f1', name: 'done.txt', size: file1.length },
+            { fileId: 'f2', name: 'big.bin', size: file2.length },
+            { fileId: 'f3', name: 'later.bin', size: file3.length },
+          ],
+        }),
+      });
+      const { token } = (await reqRes.json()) as { token: string };
+
+      // 1. Complete file 1 before drop
+      const up1 = await fetch(`http://127.0.0.1:${port1}/upload?token=${token}&fileId=f1&offset=0`, {
+        method: 'POST',
+        body: file1,
+      });
+      assert.equal(up1.status, 200);
+
+      // 2. Start file 2, upload first 100 KB, then drop TCP connection cleanly
+      const partialLen = 100 * 1024;
+      await new Promise<void>((resolve) => {
+        const req = http.request(
+          `http://127.0.0.1:${port1}/upload?token=${token}&fileId=f2&offset=0`,
+          { method: 'POST', headers: { 'Content-Length': file2.length } }
+        );
+        req.on('error', () => resolve());
+        req.write(file2.subarray(0, partialLen), () => {
+          setTimeout(() => {
+            req.destroy();
+            resolve();
+          }, 40);
+        });
+      });
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Verify .part exists (NOT deleted on failure/drop) and final output does NOT exist yet
+      const partPathF2 = path.join(partsDir, `${token}_f2.part`);
+      assert.equal(fs.existsSync(partPathF2), true);
+      assert.equal(fs.statSync(partPathF2).size, partialLen);
+      assert.equal(fs.existsSync(path.join(outDir, 'big.bin')), false);
+
+      // 3. Rediscover the same device ID at a NEW IP (e.g. 192.168.43.88 -> server2 / port2)
+      const disc2 = registry.processAnnouncement(
+        buildLocalDropAnnouncement({ id: 'receiver-uuid', name: 'Pixel 9', type: 'mobile' }),
+        '192.168.43.88',
+        5000
+      );
+      assert.equal(disc2.peer?.id, 'receiver-uuid');
+      assert.equal(disc2.peer?.ip, '192.168.43.88');
+
+      // Query GET /upload-status?token=&fileId= for f1 (completed -> skip) and f2 (offset -> resume)
+      const st1 = UploadStatusResponseSchema.parse(
+        await (await fetch(`http://127.0.0.1:${port2}/upload-status?token=${token}&fileId=f1`)).json()
+      );
+      assert.equal(st1.completed, true);
+      assert.equal(st1.received, file1.length);
+
+      const st2 = UploadStatusResponseSchema.parse(
+        await (await fetch(`http://127.0.0.1:${port2}/upload-status?token=${token}&fileId=f2`)).json()
+      );
+      assert.equal(st2.completed, false);
+      assert.equal(st2.received, partialLen);
+
+      // Trying to send fewer remaining bytes than declared fails final size check & keeps .part
+      const shortRes = await fetch(
+        `http://127.0.0.1:${port2}/upload?token=${token}&fileId=f2&offset=${st2.received}`,
+        { method: 'POST', body: file2.subarray(st2.received, st2.received + 1024) }
+      );
+      assert.equal(shortRes.status, 409);
+      assert.equal(fs.existsSync(partPathF2), true);
+      assert.equal(fs.existsSync(path.join(outDir, 'big.bin')), false);
+
+      // Query exact offset again and resume remainder cleanly to completion
+      const st2b = UploadStatusResponseSchema.parse(
+        await (await fetch(`http://127.0.0.1:${port2}/upload-status?token=${token}&fileId=f2`)).json()
+      );
+      const resumeRes = await fetch(
+        `http://127.0.0.1:${port2}/upload?token=${token}&fileId=f2&offset=${st2b.received}`,
+        { method: 'POST', body: file2.subarray(st2b.received) }
+      );
+      assert.equal(resumeRes.status, 200);
+      assert.equal(fs.existsSync(partPathF2), false);
+      assert.deepEqual(fs.readFileSync(path.join(outDir, 'big.bin')), file2);
+
+      // 4. Upload partial f3, verify .part is kept, then test 10-minute expiry deletes .part and returns 401
+      await fetch(`http://127.0.0.1:${port2}/upload?token=${token}&fileId=f3&offset=0`, {
+        method: 'POST',
+        body: file3.subarray(0, 6),
+      });
+      const partPathF3 = path.join(partsDir, `${token}_f3.part`);
+      assert.equal(fs.existsSync(partPathF3), true);
+
+      // Advance clock by 10 minutes -> expired
+      nowMs += TRANSFER_TOKEN_EXPIRY_MS;
+      const expiredStatus = await fetch(`http://127.0.0.1:${port2}/upload-status?token=${token}&fileId=f3`);
+      assert.equal(expiredStatus.status, 401);
+      assert.equal(fs.existsSync(partPathF3), false);
+
+      // 5. Verify explicit cancel deletes .part
+      const req2 = await fetch(`http://127.0.0.1:${port2}/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sender-id',
+          name: 'Office PC',
+          files: [{ fileId: 'fc', name: 'cancel.bin', size: 100 }],
+        }),
+      });
+      const { token: tok2 } = (await req2.json()) as { token: string };
+      await fetch(`http://127.0.0.1:${port2}/upload?token=${tok2}&fileId=fc&offset=0`, {
+        method: 'POST',
+        body: Buffer.alloc(20),
+      });
+      assert.equal(fs.existsSync(path.join(partsDir, `${tok2}_fc.part`)), true);
+      const cancelRes = await fetch(`http://127.0.0.1:${port2}/cancel?token=${tok2}`, { method: 'POST' });
+      assert.equal(cancelRes.status, 200);
+      assert.equal(fs.existsSync(path.join(partsDir, `${tok2}_fc.part`)), false);
+    } finally {
+      server1.close();
+      server2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Mobile-to-mobile and hotspot discovery + transfer protocol', () => {
+  it('discovers mobile peers symmetrically, ignores duplicate reply packets, and transfers files after QR/IP fallback', async () => {
+    const phoneHostReg = new DiscoveryRegistry('phone-host-uuid', PEER_TIMEOUT_MS);
+    const phoneClientReg = new DiscoveryRegistry('phone-client-uuid', PEER_TIMEOUT_MS);
+
+    const hostSock = dgram.createSocket('udp4');
+    const clientSock = dgram.createSocket('udp4');
+    await new Promise<void>((r) => hostSock.bind(0, '127.0.0.1', r));
+    await new Promise<void>((r) => clientSock.bind(0, '127.0.0.1', r));
+    const hostUdpPort = hostSock.address().port;
+    const clientUdpPort = clientSock.address().port;
+
+    let hostReplies = 0;
+    let clientReplies = 0;
+
+    hostSock.on('message', (msg, rinfo) => {
+      const parsed = JSON.parse(msg.toString('utf8')) as unknown;
+      const res = phoneHostReg.processAnnouncement(parsed, rinfo.address, Date.now());
+      if (!res.ignored && res.shouldReplyImmediately) {
+        hostReplies++;
+        const reply = Buffer.from(
+          JSON.stringify(
+            buildLocalDropAnnouncement({
+              id: 'phone-host-uuid',
+              name: 'Pixel 9 Hotspot',
+              type: 'mobile',
+              reply: true,
+            })
+          )
+        );
+        hostSock.send(reply, rinfo.port, rinfo.address);
+      }
+    });
+
+    clientSock.on('message', (msg, rinfo) => {
+      const parsed = JSON.parse(msg.toString('utf8')) as unknown;
+      const res = phoneClientReg.processAnnouncement(parsed, rinfo.address, Date.now());
+      if (!res.ignored && res.shouldReplyImmediately) {
+        clientReplies++;
+        const reply = Buffer.from(
+          JSON.stringify(
+            buildLocalDropAnnouncement({
+              id: 'phone-client-uuid',
+              name: 'Galaxy S24',
+              type: 'mobile',
+              reply: true,
+            })
+          )
+        );
+        clientSock.send(reply, rinfo.port, rinfo.address);
+      }
+    });
+
+    // Client phone announces across hotspot subnet to host phone
+    clientSock.send(
+      Buffer.from(
+        JSON.stringify(
+          buildLocalDropAnnouncement({
+            id: 'phone-client-uuid',
+            name: 'Galaxy S24',
+            type: 'mobile',
+          })
+        )
+      ),
+      hostUdpPort,
+      '127.0.0.1'
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(phoneHostReg.list().length, 1);
+    assert.equal(phoneHostReg.list()[0].type, 'phone');
+    assert.equal(phoneClientReg.list().length, 1);
+    assert.equal(phoneClientReg.list()[0].type, 'phone');
+    assert.equal(hostReplies, 1);
+    assert.equal(clientReplies, 0);
+
+    const hotspotQr = parseLocalDropQrPayload(
+      JSON.stringify(
+        buildLocalDropQrPayload({
+          ips: ['192.168.43.1', '192.168.49.1'],
+          port: HTTP_PORT,
+          id: 'phone-host-uuid',
+          name: 'Pixel 9 Hotspot',
+        })
+      )
+    );
+    assert.deepEqual(hotspotQr?.ips, ['192.168.43.1', '192.168.49.1']);
+
+    const hotspotPeer = phoneClientReg.processAnnouncement(
+      buildLocalDropAnnouncement({
+        id: 'phone-host-uuid',
+        name: 'Pixel 9 Hotspot',
+        type: 'mobile',
+      }),
+      '192.168.43.1',
+      Date.now()
+    );
+    assert.equal(hotspotPeer.peer?.ip, '192.168.43.1');
+
+    hostSock.close();
+    clientSock.close();
+    assert.ok(clientUdpPort > 0);
+  });
+});
+
+
 

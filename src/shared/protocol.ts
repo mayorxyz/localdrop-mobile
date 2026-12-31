@@ -22,6 +22,7 @@ export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 export const PROGRESS_THROTTLE_HZ = 4;
 export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
 export const STREAM_REQUEST_TIMEOUT_MS = 30_000;
+export const TRANSFER_TOKEN_EXPIRY_MS = 10 * 60 * 1000;
 
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -136,6 +137,13 @@ export const TransferAcceptResponseSchema = z.object({
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
 
+export const UploadStatusResponseSchema = z.object({
+  received: z.number().int().nonnegative(),
+  completed: z.boolean().optional().default(false),
+  size: z.number().int().nonnegative().optional(),
+});
+export type UploadStatusResponse = z.infer<typeof UploadStatusResponseSchema>;
+
 export const TransferDirectionSchema = z.enum(['sent', 'received']);
 export type TransferDirection = z.infer<typeof TransferDirectionSchema>;
 
@@ -171,6 +179,7 @@ export const TransferRecordSchema = z.object({
   dateGroup: z.string(),
   timestampLabel: z.string(),
   errorMessage: z.string().optional(),
+  disconnectedAtMs: z.number().nonnegative().optional(),
   speedHistory: z.array(SpeedSampleSchema),
   resumable: z.boolean().default(true),
   verifiedSha256: z.boolean().default(false),

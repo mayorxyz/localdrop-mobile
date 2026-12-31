@@ -16,6 +16,7 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const isQueued = transfer.status === 'queued';
+  const isPaused = transfer.status === 'paused';
   const isActive = transfer.status === 'sending' || transfer.status === 'receiving';
   const isFailed = transfer.status === 'failed';
   const isCompleted = transfer.status === 'completed';
@@ -43,7 +44,7 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
       : transfer.status === 'receiving'
       ? 'Receiving'
       : transfer.status === 'paused'
-      ? 'Paused'
+      ? 'Waiting for connection'
       : transfer.status === 'failed'
       ? 'Failed'
       : transfer.status === 'cancelled'
@@ -99,13 +100,25 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
         </View>
       ) : null}
 
+      {isPaused ? (
+        <View style={styles.pausedBox}>
+          <Text style={styles.pausedText}>
+            Waiting for connection · auto-resumes when reconnected
+          </Text>
+        </View>
+      ) : null}
+
       <View style={styles.progressTrack}>
         <View
           style={[
             styles.progressFill,
             {
               width: `${pct}%`,
-              backgroundColor: isFailed ? colors.error : isCancelled ? colors.chipGrey : colors.ink,
+              backgroundColor: isFailed
+                ? colors.error
+                : isCancelled || isPaused
+                ? colors.chipGrey
+                : colors.ink,
             },
           ]}
         />
@@ -139,7 +152,7 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
         </View>
       )}
 
-      {(isActive || isQueued || isFailed || isCancelled) && (
+      {(isActive || isQueued || isPaused || isFailed || isCancelled) && (
         <View style={styles.actionsRow}>
           {(isFailed || isCancelled) && transfer.direction === 'sent' && (
             <Pressable
@@ -152,7 +165,7 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
               <Text style={styles.retryLabel}>Retry</Text>
             </Pressable>
           )}
-          {(isActive || isQueued) && (
+          {(isActive || isQueued || isPaused) && (
             <Pressable
               onPress={() => onCancel(transfer.id)}
               accessibilityRole="button"
@@ -201,6 +214,8 @@ const createStyles = (colors: ThemeColors) =>
     pctUnit: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
     errorBox: { marginTop: 10, borderRadius: radius.inner, backgroundColor: colors.errorBg, padding: 10 },
     errorText: { fontFamily: fonts.regular, fontSize: 12, color: colors.error },
+    pausedBox: { marginTop: 10, borderRadius: radius.inner, backgroundColor: colors.surface, padding: 10 },
+    pausedText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
     progressTrack: { marginTop: 12, height: 6, borderRadius: radius.pill, backgroundColor: colors.bg, overflow: 'hidden' },
     progressFill: { height: '100%', borderRadius: radius.pill },
     statsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },

@@ -22,7 +22,10 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class IncomingFileMeta(
     val id: String,
@@ -37,13 +40,27 @@ data class IncomingFileMeta(
 data class IncomingSession(
     val sessionId: String,
     val token: String,
+    val senderId: String,
     val senderIp: String,
     val senderName: String,
     val files: Map<String, IncomingFileMeta>,
     val partFiles: ConcurrentHashMap<String, File> = ConcurrentHashMap(),
+    val completedFiles: ConcurrentHashMap<String, Boolean> = ConcurrentHashMap(),
+    val cancelledFiles: ConcurrentHashMap<String, Boolean> = ConcurrentHashMap(),
+    val fileLocks: ConcurrentHashMap<String, Any> = ConcurrentHashMap(),
+    val activeUploads: AtomicInteger = AtomicInteger(0),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
+    val expired: AtomicBoolean = AtomicBoolean(false),
+    @Volatile var disconnectedAtMs: Long? = null,
     @Volatile var lastActivityMs: Long = System.currentTimeMillis()
-)
+) {
+    fun isFileCancelled(fileId: String): Boolean = cancelled.get() || cancelledFiles[fileId] == true
+
+    fun hasPendingIncompleteFiles(): Boolean {
+        if (cancelled.get() || expired.get()) return false
+        return files.keys.any { fid -> completedFiles[fid] != true && cancelledFiles[fid] != true }
+    }
+}
 
 data class PendingApproval(
     val requestId: String,
@@ -76,7 +93,8 @@ data class PendingStreamApproval(
  * - GET  /info                       -> discovery JSON
  * - POST /hello                      -> registers caller peer and returns own discovery JSON
  * - POST /request                    -> Accept returns 200 {token}; decline returns 403
- * - POST /upload?token=&fileId=      -> raw streamed upload (Content-Length or chunked)
+ * - GET  /upload-status?token=&fileId= -> returns {received, completed, size}
+ * - POST /upload?token=&fileId=&offset= -> raw streamed upload appending to .part
  * - POST /cancel?token=              -> cancels active session and removes temp files
  * - GET/HEAD /stream/<id>/<name>?key -> Range-enabled (206) single-file media streaming
  * - POST /stream-request             -> Accept returns 200; decline/30s expiry returns 403
@@ -94,12 +112,14 @@ class LocalDropHttpServer(
     private val onIncomingRequest: (Map<String, Any?>) -> Unit,
     private val onProgress: (Map<String, Any?>) -> Unit,
     private val onIncomingStreamRequest: (Map<String, Any?>) -> Unit,
-    private val onStreamStopped: (streamId: String, reason: String) -> Unit
+    private val onStreamStopped: (streamId: String, reason: String) -> Unit,
+    private val onTransferActivityChanged: () -> Unit = {}
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     // Allow concurrent file streams, media Range seeks, control requests, and accept loop.
     private val executor = Executors.newFixedThreadPool(32)
+    private var sweeper: ScheduledExecutorService? = null
     private val sessions = ConcurrentHashMap<String, IncomingSession>()
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
     private val outgoingStreams = ConcurrentHashMap<String, ActiveStreamSession>()
@@ -113,6 +133,23 @@ class LocalDropHttpServer(
     }
 
     fun isRunning(): Boolean = running.get()
+
+    /**
+     * Returns (activeSessionsWithInFlightReads, pausedOrWaitingIncompleteSessions).
+     */
+    fun getIncomingTransferSummary(): Pair<Int, Int> {
+        var active = 0
+        var waiting = 0
+        for (session in sessions.values) {
+            if (session.cancelled.get() || session.expired.get()) continue
+            if (session.activeUploads.get() > 0) {
+                active++
+            } else if (session.hasPendingIncompleteFiles()) {
+                waiting++
+            }
+        }
+        return active to waiting
+    }
 
     fun hasActiveOutgoingStreams(): Boolean = outgoingStreams.values.any { !it.stopped.get() }
 
@@ -202,6 +239,9 @@ class LocalDropHttpServer(
             socket.receiveBufferSize = LocalDropSecurity.DEFAULT_SOCKET_BUFFER_BYTES
             serverSocket = socket
             executor.execute { acceptLoop(socket) }
+            sweeper = Executors.newSingleThreadScheduledExecutor().also { exec ->
+                exec.scheduleWithFixedDelay({ sweepExpiredSessions() }, 15L, 15L, TimeUnit.SECONDS)
+            }
             true
         } catch (_: Exception) {
             running.set(false)
@@ -211,6 +251,8 @@ class LocalDropHttpServer(
 
     fun stop() {
         running.set(false)
+        sweeper?.shutdownNow()
+        sweeper = null
         pendingApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
         pendingApprovals.clear()
         pendingStreamApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
@@ -222,6 +264,7 @@ class LocalDropHttpServer(
             cleanupSessionParts(it)
         }
         sessions.clear()
+        onTransferActivityChanged()
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -242,6 +285,66 @@ class LocalDropHttpServer(
         session.cancelled.set(true)
         cleanupSessionParts(session)
         sessions.remove(sessionId)
+        onTransferActivityChanged()
+    }
+
+    fun cancelLocalFile(sessionId: String, fileId: String) {
+        if (fileId.isBlank()) {
+            cancelLocalSession(sessionId)
+            return
+        }
+        val session = sessions[sessionId] ?: return
+        session.cancelledFiles[fileId] = true
+        cleanupSinglePart(session, fileId)
+        if (!session.hasPendingIncompleteFiles() && session.activeUploads.get() == 0) {
+            sessions.remove(sessionId)
+        }
+        onTransferActivityChanged()
+    }
+
+    private fun sweepExpiredSessions() {
+        val now = System.currentTimeMillis()
+        var changed = false
+        for (session in sessions.values.toList()) {
+            if (session.cancelled.get() || session.expired.get()) continue
+            if (session.activeUploads.get() > 0) continue
+
+            val refTime = session.disconnectedAtMs ?: session.lastActivityMs
+            if (now - refTime < TRANSFER_TOKEN_EXPIRY_MS) continue
+
+            if (!session.hasPendingIncompleteFiles()) {
+                // All files already completed; quietly drop token metadata without failing.
+                sessions.remove(session.sessionId)
+                changed = true
+                continue
+            }
+
+            if (session.expired.compareAndSet(false, true)) {
+                sessions.remove(session.sessionId)
+                for (meta in session.files.values) {
+                    if (session.completedFiles[meta.id] == true || session.isFileCancelled(meta.id)) continue
+                    val partLen = session.partFiles[meta.id]?.let { f ->
+                        if (f.exists()) minOf(f.length(), meta.size) else 0L
+                    } ?: 0L
+                    emitProgress(
+                        sessionId = session.sessionId,
+                        meta = meta,
+                        status = "failed",
+                        transferred = partLen,
+                        speedBps = 0.0,
+                        etaSeconds = null,
+                        errorMessage = "Transfer expired after 10 minutes without connection",
+                        savedPath = null,
+                        sha256 = null
+                    )
+                }
+                cleanupSessionParts(session)
+                changed = true
+            }
+        }
+        if (changed) {
+            onTransferActivityChanged()
+        }
     }
 
     private fun discoveryJson(): JSONObject = JSONObject()
@@ -272,7 +375,7 @@ class LocalDropHttpServer(
             try {
                 val input = BufferedInputStream(sock.getInputStream(), LocalDropSecurity.MIN_STREAM_BUFFER_BYTES)
                 val output = BufferedOutputStream(sock.getOutputStream(), 32 * 1024)
-                val senderIp = sock.inetAddress?.hostAddress ?: "0.0.0.0"
+                val senderIp = (sock.inetAddress?.hostAddress ?: "0.0.0.0").removePrefix("::ffff:")
                 var served = 0
 
                 // HTTP/1.1 Keep-Alive loop reuses TCP connections across requests and files.
@@ -313,14 +416,21 @@ class LocalDropHttpServer(
                         method == "POST" && rawPath == "/request" -> {
                             handleTransferRequest(senderIp, headers, input, output, keepAlive)
                         }
+                        method == "GET" && rawPath == "/upload-status" -> {
+                            val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
+                            val fileId = queryParams["fileId"].orEmpty()
+                            handleUploadStatus(token, fileId, output, keepAlive)
+                        }
                         method == "POST" && rawPath == "/upload" -> {
                             val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
                             val fileId = queryParams["fileId"].orEmpty()
-                            handleFileUpload(token, fileId, headers, input, output, keepAlive)
+                            val rawOffset = queryParams["offset"]
+                            handleFileUpload(token, fileId, rawOffset, headers, input, output, keepAlive)
                         }
                         method == "POST" && rawPath == "/cancel" -> {
                             val token = queryParams["token"].orEmpty().ifEmpty { LocalDropSecurity.extractToken(headers) }
-                            handleCancel(token, output, keepAlive)
+                            val fileId = queryParams["fileId"]?.trim().orEmpty()
+                            handleCancel(token, fileId, output, keepAlive)
                         }
                         (method == "GET" || method == "HEAD") && rawPath.startsWith("/stream/") -> {
                             handleStreamMedia(
@@ -535,10 +645,12 @@ class LocalDropHttpServer(
         sessions[sessionId] = IncomingSession(
             sessionId = sessionId,
             token = token,
+            senderId = senderId,
             senderIp = senderIp,
             senderName = senderName,
             files = parsedFiles
         )
+        onTransferActivityChanged()
 
         sendJson(output, 200, "OK", JSONObject().put("token", token), keepAlive = keepAlive)
         return true
@@ -554,16 +666,87 @@ class LocalDropHttpServer(
         return null
     }
 
+    private fun handleUploadStatus(
+        providedToken: String,
+        fileId: String,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        val session = findSessionByToken(providedToken)
+        if (session == null || session.cancelled.get() || session.expired.get()) {
+            sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid or expired token"), keepAlive = false)
+            return false
+        }
+
+        val meta = session.files[fileId]
+        if (meta == null) {
+            sendJson(output, 404, "Not Found", JSONObject().put("error", "File not declared in request"), keepAlive = keepAlive)
+            return true
+        }
+        if (session.isFileCancelled(fileId)) {
+            sendJson(
+                output,
+                410,
+                "Gone",
+                JSONObject().put("error", "File transfer cancelled").put("cancelled", true),
+                keepAlive = keepAlive
+            )
+            return true
+        }
+
+        session.lastActivityMs = System.currentTimeMillis()
+        session.disconnectedAtMs = null
+
+        if (session.completedFiles[fileId] == true) {
+            sendJson(
+                output,
+                200,
+                "OK",
+                JSONObject()
+                    .put("received", meta.size)
+                    .put("completed", true)
+                    .put("size", meta.size),
+                keepAlive = keepAlive
+            )
+            return true
+        }
+
+        val partsDir = storage.partsDir()
+        val partName = "${session.sessionId}_${fileId}.part"
+        val partFile = session.partFiles[fileId] ?: runCatching {
+            LocalDropSecurity.resolveConfinedFile(partsDir, partName)
+        }.getOrNull()
+
+        val received = if (partFile != null && partFile.exists() && partFile.isFile) {
+            minOf(partFile.length(), meta.size)
+        } else {
+            0L
+        }
+
+        sendJson(
+            output,
+            200,
+            "OK",
+            JSONObject()
+                .put("received", received)
+                .put("completed", false)
+                .put("size", meta.size),
+            keepAlive = keepAlive
+        )
+        return true
+    }
+
     private fun handleFileUpload(
         providedToken: String,
         fileId: String,
+        rawOffset: String?,
         headers: Map<String, String>,
         input: BufferedInputStream,
         output: BufferedOutputStream,
         keepAlive: Boolean
     ): Boolean {
         val session = findSessionByToken(providedToken)
-        if (session == null || session.cancelled.get()) {
+        if (session == null || session.cancelled.get() || session.expired.get()) {
             sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid or expired token"), keepAlive = false)
             return false
         }
@@ -574,78 +757,255 @@ class LocalDropHttpServer(
             return false
         }
 
+        val offset = if (rawOffset == null) {
+            0L
+        } else {
+            rawOffset.toLongOrNull() ?: run {
+                sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid offset"), keepAlive = false)
+                return false
+            }
+        }
+        if (offset < 0L || offset > meta.size) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Offset out of range"), keepAlive = false)
+            return false
+        }
+
         val chunked = isChunked(headers)
         val contentLength = headers["content-length"]?.toLongOrNull()
         if (!chunked && (contentLength == null || contentLength < 0L)) {
             sendJson(output, 411, "Length Required", JSONObject().put("error", "Content-Length or chunked encoding required"), keepAlive = false)
             return false
         }
-
-        if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
-            output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
-            output.flush()
+        if (!chunked && contentLength != null && offset + contentLength > meta.size) {
+            sendJson(output, 400, "Bad Request", JSONObject().put("error", "Upload exceeds declared file size"), keepAlive = false)
+            return false
         }
 
-        val partsDir = storage.partsDir()
-        val partName = "${session.sessionId}_${fileId}.part"
-        val partFile = session.partFiles.getOrPut(fileId) {
-            LocalDropSecurity.resolveConfinedFile(partsDir, partName)
-        }
-
-        val bufferSize = LocalDropSecurity.chooseStreamBufferBytes(contentLength ?: meta.size)
-        val buffer = ByteArray(bufferSize)
-        val digest = MessageDigest.getInstance("SHA-256")
-        var writtenBytes = 0L
-        var lastEmitNanos = 0L
-        val startedAtNanos = System.nanoTime()
-
-        wifiLock.acquire()
-        return try {
-            val streamOk = BufferedOutputStream(FileOutputStream(partFile, false), bufferSize).use { out ->
-                val result = if (chunked) {
-                    streamChunkedBody(input, buffer, session, meta, digest, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out, output)
-                } else {
-                    streamFixedLengthBody(input, contentLength!!, buffer, session, meta, digest, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out, output)
-                }
-                if (result) out.flush()
-                result
+        val fileLock = session.fileLocks.computeIfAbsent(fileId) { Any() }
+        synchronized(fileLock) {
+            if (session.cancelled.get() || session.expired.get()) {
+                sendJson(output, 401, "Unauthorized", JSONObject().put("error", "Invalid or expired token"), keepAlive = false)
+                return false
             }
-
-            if (!streamOk) {
-                runCatching { partFile.delete() }
-                session.partFiles.remove(fileId)
+            if (session.isFileCancelled(fileId)) {
+                cleanupSinglePart(session, fileId)
+                sendJson(
+                    output,
+                    410,
+                    "Gone",
+                    JSONObject().put("error", "File transfer cancelled").put("cancelled", true),
+                    keepAlive = false
+                )
                 return false
             }
 
-            val saved = storage.publishPart(
-                relativePath = meta.relativePath,
-                fileName = meta.name,
-                mimeType = meta.mimeType,
-                partFile = partFile
-            )
-            saved.fallbackLocation?.let { fallback ->
-                onSaveLocationFallback(fallback)
+            // Completed files are never overwritten or re-saved.
+            if (session.completedFiles[fileId] == true) {
+                emitProgress(session.sessionId, meta, "completed", meta.size, 0.0, 0.0, null, null, null)
+                sendJson(
+                    output,
+                    200,
+                    "OK",
+                    JSONObject()
+                        .put("ok", true)
+                        .put("alreadyCompleted", true)
+                        .put("bytesReceived", meta.size),
+                    keepAlive = false
+                )
+                return false
             }
-            session.partFiles.remove(fileId)
-            val sha256Hex = LocalDropSecurity.bytesToHex(digest.digest())
-            emitProgress(session.sessionId, meta, "completed", writtenBytes, 0.0, 0.0, null, saved.displayPath, sha256Hex)
 
-            val body = JSONObject()
-                .put("ok", true)
-                .put("savedName", saved.displayName)
-                .put("bytesReceived", writtenBytes)
-                .put("sha256", sha256Hex)
-            sendJson(output, 200, "OK", body, keepAlive = keepAlive)
-            true
-        } catch (e: Exception) {
-            runCatching { partFile.delete() }
-            session.partFiles.remove(fileId)
-            emitProgress(session.sessionId, meta, "failed", writtenBytes, 0.0, null, e.message ?: "Write failed", null, null)
-            sendJson(output, 500, "Internal Server Error", JSONObject().put("error", "Failed to save file"), keepAlive = false)
-            false
-        } finally {
-            wifiLock.release()
+            val partsDir = storage.partsDir()
+            val partName = "${session.sessionId}_${fileId}.part"
+            val partFile = session.partFiles.getOrPut(fileId) {
+                LocalDropSecurity.resolveConfinedFile(partsDir, partName)
+            }
+
+            val existingLength = if (partFile.exists() && partFile.isFile) partFile.length() else 0L
+            if (offset > existingLength) {
+                sendJson(
+                    output,
+                    409,
+                    "Conflict",
+                    JSONObject()
+                        .put("error", "Offset exceeds received bytes")
+                        .put("received", existingLength),
+                    keepAlive = false
+                )
+                return false
+            }
+
+            if (offset > 0L && offset < existingLength) {
+                runCatching {
+                    FileOutputStream(partFile, true).use { fos ->
+                        fos.channel.truncate(offset)
+                    }
+                }
+            }
+
+            if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                output.flush()
+            }
+
+            val remainingExpected = maxOf(0L, meta.size - offset)
+            val bufferSize = LocalDropSecurity.chooseStreamBufferBytes(contentLength ?: remainingExpected)
+            val buffer = ByteArray(bufferSize)
+            val digest = if (offset == 0L) MessageDigest.getInstance("SHA-256") else null
+            var writtenBytes = offset
+            var lastEmitNanos = 0L
+            val startedAtNanos = System.nanoTime()
+
+            session.activeUploads.incrementAndGet()
+            session.disconnectedAtMs = null
+            session.lastActivityMs = System.currentTimeMillis()
+            onTransferActivityChanged()
+            wifiLock.acquire()
+
+            return try {
+                val appendMode = offset > 0L
+                val streamOk = BufferedOutputStream(FileOutputStream(partFile, appendMode), bufferSize).use { out ->
+                    val result = if (chunked) {
+                        streamChunkedBody(input, buffer, session, meta, digest, offset, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out)
+                    } else {
+                        streamFixedLengthBody(input, contentLength!!, buffer, session, meta, digest, offset, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out)
+                    }
+                    out.flush()
+                    result
+                }
+
+                if (!streamOk) {
+                    if (session.isFileCancelled(fileId) || !running.get()) {
+                        if (session.isFileCancelled(fileId)) {
+                            cleanupSinglePart(session, fileId)
+                            emitProgress(session.sessionId, meta, "cancelled", writtenBytes, 0.0, null, "Cancelled", null, null)
+                        }
+                        runCatching {
+                            sendJson(
+                                output,
+                                499,
+                                "Client Closed",
+                                JSONObject().put("error", "Cancelled").put("cancelled", true),
+                                keepAlive = false
+                            )
+                        }
+                        return false
+                    }
+                    // Keep .part file intact and wait up to 10 minutes for connection recovery.
+                    val partLen = if (partFile.exists()) minOf(partFile.length(), meta.size) else writtenBytes
+                    session.disconnectedAtMs = System.currentTimeMillis()
+                    emitProgress(session.sessionId, meta, "paused", partLen, 0.0, null, "Waiting for connection", null, null)
+                    runCatching {
+                        sendJson(
+                            output,
+                            400,
+                            "Bad Request",
+                            JSONObject().put("error", "Stream interrupted").put("received", partLen),
+                            keepAlive = false
+                        )
+                    }
+                    return false
+                }
+
+                // Verify the final size matches declared metadata before publishing/renaming.
+                val finalSize = if (partFile.exists()) partFile.length() else 0L
+                if (finalSize != meta.size) {
+                    val safeLen = minOf(finalSize, meta.size)
+                    session.disconnectedAtMs = System.currentTimeMillis()
+                    emitProgress(session.sessionId, meta, "paused", safeLen, 0.0, null, "Waiting for connection", null, null)
+                    runCatching {
+                        sendJson(
+                            output,
+                            409,
+                            "Conflict",
+                            JSONObject()
+                                .put("error", "Incomplete upload size")
+                                .put("received", safeLen)
+                                .put("expected", meta.size),
+                            keepAlive = false
+                        )
+                    }
+                    return false
+                }
+
+                val sha256Hex = if (digest != null) {
+                    LocalDropSecurity.bytesToHex(digest.digest())
+                } else {
+                    computeFileSha256(partFile, buffer)
+                }
+
+                val saved = storage.publishPart(
+                    relativePath = meta.relativePath,
+                    fileName = meta.name,
+                    mimeType = meta.mimeType,
+                    partFile = partFile
+                )
+                saved.fallbackLocation?.let { fallback ->
+                    onSaveLocationFallback(fallback)
+                }
+                session.completedFiles[fileId] = true
+                session.partFiles.remove(fileId)
+                emitProgress(
+                    sessionId = session.sessionId,
+                    meta = meta,
+                    status = "completed",
+                    transferred = finalSize,
+                    speedBps = 0.0,
+                    etaSeconds = 0.0,
+                    errorMessage = null,
+                    savedPath = saved.displayPath,
+                    sha256 = sha256Hex,
+                    savedUri = saved.contentUri
+                )
+
+                val body = JSONObject()
+                    .put("ok", true)
+                    .put("savedName", saved.displayName)
+                    .put("bytesReceived", finalSize)
+                    .put("sha256", sha256Hex)
+                sendJson(output, 200, "OK", body, keepAlive = keepAlive)
+                true
+            } catch (_: Exception) {
+                if (session.isFileCancelled(fileId) || !running.get()) {
+                    if (session.isFileCancelled(fileId)) {
+                        cleanupSinglePart(session, fileId)
+                        emitProgress(session.sessionId, meta, "cancelled", writtenBytes, 0.0, null, "Cancelled", null, null)
+                    }
+                    return false
+                }
+                // Connection dropped or socket failed — keep .part and show "Waiting for connection".
+                val partLen = if (partFile.exists()) minOf(partFile.length(), meta.size) else writtenBytes
+                session.disconnectedAtMs = System.currentTimeMillis()
+                emitProgress(session.sessionId, meta, "paused", partLen, 0.0, null, "Waiting for connection", null, null)
+                runCatching {
+                    sendJson(
+                        output,
+                        500,
+                        "Internal Server Error",
+                        JSONObject().put("error", "Connection interrupted").put("received", partLen),
+                        keepAlive = false
+                    )
+                }
+                false
+            } finally {
+                wifiLock.release()
+                session.activeUploads.decrementAndGet()
+                session.lastActivityMs = System.currentTimeMillis()
+                onTransferActivityChanged()
+            }
         }
+    }
+
+    private fun computeFileSha256(file: File, buffer: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buffer)
+                if (n <= 0) break
+                md.update(buffer, 0, n)
+            }
+        }
+        return LocalDropSecurity.bytesToHex(md.digest())
     }
 
     private fun streamFixedLengthBody(
@@ -654,35 +1014,32 @@ class LocalDropHttpServer(
         buffer: ByteArray,
         session: IncomingSession,
         meta: IncomingFileMeta,
-        digest: MessageDigest,
+        digest: MessageDigest?,
+        startOffset: Long,
         startedAtNanos: Long,
         getWritten: () -> Long,
         setWritten: (Long) -> Unit,
         getLastEmit: () -> Long,
         setLastEmit: (Long) -> Unit,
-        out: BufferedOutputStream,
-        responseOut: BufferedOutputStream
+        out: BufferedOutputStream
     ): Boolean {
         var remaining = expectedBytes
         while (remaining > 0L) {
-            if (session.cancelled.get() || !running.get()) {
-                sendJson(responseOut, 499, "Client Closed", JSONObject().put("error", "Cancelled"), keepAlive = false)
+            if (session.isFileCancelled(meta.id) || session.expired.get() || !running.get()) {
                 return false
             }
             val toRead = minOf(remaining, buffer.size.toLong()).toInt()
             val n = input.read(buffer, 0, toRead)
             if (n <= 0) {
-                sendJson(responseOut, 400, "Bad Request", JSONObject().put("error", "Stream ended early"), keepAlive = false)
-                emitProgress(session.sessionId, meta, "failed", getWritten(), 0.0, null, "Upload interrupted", null, null)
                 return false
             }
-            digest.update(buffer, 0, n)
+            digest?.update(buffer, 0, n)
             out.write(buffer, 0, n)
             remaining -= n
             val nowWritten = getWritten() + n
             setWritten(nowWritten)
             session.lastActivityMs = System.currentTimeMillis()
-            maybeEmitProgress(session.sessionId, meta, nowWritten, startedAtNanos, getLastEmit, setLastEmit)
+            maybeEmitProgress(session.sessionId, meta, nowWritten, startOffset, startedAtNanos, getLastEmit, setLastEmit)
         }
         return true
     }
@@ -692,14 +1049,14 @@ class LocalDropHttpServer(
         buffer: ByteArray,
         session: IncomingSession,
         meta: IncomingFileMeta,
-        digest: MessageDigest,
+        digest: MessageDigest?,
+        startOffset: Long,
         startedAtNanos: Long,
         getWritten: () -> Long,
         setWritten: (Long) -> Unit,
         getLastEmit: () -> Long,
         setLastEmit: (Long) -> Unit,
-        out: BufferedOutputStream,
-        responseOut: BufferedOutputStream
+        out: BufferedOutputStream
     ): Boolean {
         while (true) {
             val sizeLine = readLineLimited(input, 128) ?: return false
@@ -715,20 +1072,19 @@ class LocalDropHttpServer(
             }
             var remaining = chunkSize
             while (remaining > 0L) {
-                if (session.cancelled.get() || !running.get()) {
-                    sendJson(responseOut, 499, "Client Closed", JSONObject().put("error", "Cancelled"), keepAlive = false)
+                if (session.isFileCancelled(meta.id) || session.expired.get() || !running.get()) {
                     return false
                 }
                 val toRead = minOf(remaining, buffer.size.toLong()).toInt()
                 val n = input.read(buffer, 0, toRead)
                 if (n <= 0) return false
-                digest.update(buffer, 0, n)
+                digest?.update(buffer, 0, n)
                 out.write(buffer, 0, n)
                 remaining -= n
                 val nowWritten = getWritten() + n
                 setWritten(nowWritten)
                 session.lastActivityMs = System.currentTimeMillis()
-                maybeEmitProgress(session.sessionId, meta, nowWritten, startedAtNanos, getLastEmit, setLastEmit)
+                maybeEmitProgress(session.sessionId, meta, nowWritten, startOffset, startedAtNanos, getLastEmit, setLastEmit)
             }
             // Consume CRLF after each chunk payload.
             consumeChunkCrlf(input)
@@ -746,6 +1102,7 @@ class LocalDropHttpServer(
         sessionId: String,
         meta: IncomingFileMeta,
         written: Long,
+        startOffset: Long,
         startedAtNanos: Long,
         getLastEmit: () -> Long,
         setLastEmit: (Long) -> Unit
@@ -754,7 +1111,8 @@ class LocalDropHttpServer(
         if (nowNanos - getLastEmit() >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS) {
             setLastEmit(nowNanos)
             val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
-            val speed = written / elapsedSec
+            val deltaBytes = maxOf(0L, written - startOffset)
+            val speed = deltaBytes / elapsedSec
             val eta = if (speed > 0 && meta.size > written) (meta.size - written) / speed else null
             emitProgress(sessionId, meta, "receiving", written, speed, eta, null, null, null)
         }
@@ -762,6 +1120,7 @@ class LocalDropHttpServer(
 
     private fun handleCancel(
         providedToken: String,
+        fileId: String,
         output: BufferedOutputStream,
         keepAlive: Boolean
     ): Boolean {
@@ -770,12 +1129,31 @@ class LocalDropHttpServer(
             sendJson(output, 404, "Not Found", JSONObject().put("error", "Session not found"), keepAlive = keepAlive)
             return true
         }
+        if (fileId.isNotEmpty()) {
+            val meta = session.files[fileId]
+            if (meta == null) {
+                sendJson(output, 404, "Not Found", JSONObject().put("error", "File not found in session"), keepAlive = keepAlive)
+                return true
+            }
+            session.cancelledFiles[fileId] = true
+            cleanupSinglePart(session, fileId)
+            emitProgress(session.sessionId, meta, "cancelled", 0L, 0.0, null, "Cancelled by sender", null, null)
+            if (!session.hasPendingIncompleteFiles() && session.activeUploads.get() == 0) {
+                sessions.remove(session.sessionId)
+            }
+            onTransferActivityChanged()
+            sendJson(output, 200, "OK", JSONObject().put("ok", true).put("fileId", fileId), keepAlive = keepAlive)
+            return true
+        }
         session.cancelled.set(true)
         cleanupSessionParts(session)
         session.files.values.forEach { meta ->
-            emitProgress(session.sessionId, meta, "cancelled", 0L, 0.0, null, "Cancelled by sender", null, null)
+            if (session.completedFiles[meta.id] != true && !session.isFileCancelled(meta.id)) {
+                emitProgress(session.sessionId, meta, "cancelled", 0L, 0.0, null, "Cancelled by sender", null, null)
+            }
         }
         sessions.remove(session.sessionId)
+        onTransferActivityChanged()
         sendJson(output, 200, "OK", JSONObject().put("ok", true), keepAlive = keepAlive)
         return true
     }
@@ -1101,6 +1479,20 @@ class LocalDropHttpServer(
         return true
     }
 
+    private fun cleanupSinglePart(session: IncomingSession, fileId: String) {
+        val baseDir = storage.partsDir().canonicalPath
+        val partFile = session.partFiles.remove(fileId) ?: runCatching {
+            LocalDropSecurity.resolveConfinedFile(storage.partsDir(), "${session.sessionId}_${fileId}.part")
+        }.getOrNull() ?: return
+        try {
+            if (partFile.canonicalPath.startsWith(baseDir + File.separator) && partFile.exists()) {
+                partFile.delete()
+            }
+        } catch (_: Exception) {
+            // ignore cleanup error
+        }
+    }
+
     private fun cleanupSessionParts(session: IncomingSession) {
         val baseDir = storage.partsDir().canonicalPath
         session.partFiles.values.forEach { file ->
@@ -1124,7 +1516,8 @@ class LocalDropHttpServer(
         etaSeconds: Double?,
         errorMessage: String?,
         savedPath: String?,
-        sha256: String?
+        sha256: String?,
+        savedUri: String? = null
     ) {
         onProgress(
             mapOf(
@@ -1139,6 +1532,7 @@ class LocalDropHttpServer(
                 "etaSeconds" to etaSeconds,
                 "errorMessage" to errorMessage,
                 "savedPath" to savedPath,
+                "savedUri" to savedUri,
                 "sha256" to sha256
             )
         )
@@ -1237,5 +1631,6 @@ class LocalDropHttpServer(
         private const val MAX_KEEP_ALIVE_REQUESTS = 100
         private const val STREAM_REQUEST_TIMEOUT_MS = 30_000L
         private const val STREAM_CHUNK_BUFFER_BYTES = 256 * 1024
+        const val TRANSFER_TOKEN_EXPIRY_MS = 10L * 60L * 1000L
     }
 }

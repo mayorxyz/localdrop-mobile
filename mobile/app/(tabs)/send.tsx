@@ -109,7 +109,7 @@ export default function SendScreen() {
             onPress={() => router.push('/(tabs)/devices')}
             style={styles.noPeersCard}
           >
-            <Text style={styles.noPeersText}>No devices added yet. Tap to enter desktop IP.</Text>
+            <Text style={styles.noPeersText}>No devices found yet. Tap to discover nearby phones or connect by QR / IP.</Text>
           </Pressable>
         ) : (
           <View style={styles.peersList}>

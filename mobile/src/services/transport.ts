@@ -1,5 +1,6 @@
 import {
   LocalDropNativeBridge,
+  NativeDiscoveryStatus,
   NativeIncomingStreamRequest,
   NativeOpenPlayerResult,
   NativePeerInfo,
@@ -10,6 +11,8 @@ import {
   NativeStreamStoppedPayload,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
+  NativeUploadResult,
+  NativeUploadStatusResult,
 } from 'localdrop-native';
 import {
   buildTransferBatches,
@@ -172,6 +175,14 @@ export async function stopPeerDiscovery() {
   return LocalDropNativeBridge.stopDiscovery();
 }
 
+export async function restartPeerDiscovery(): Promise<NativeDiscoveryStatus> {
+  return LocalDropNativeBridge.restartDiscovery();
+}
+
+export async function getNativeDiscoveryStatus(): Promise<NativeDiscoveryStatus> {
+  return LocalDropNativeBridge.getDiscoveryStatus();
+}
+
 export async function announcePeerNow() {
   return LocalDropNativeBridge.announceNow();
 }
@@ -257,6 +268,23 @@ export async function requestTransferToPeer(params: {
   return TransferAcceptResponseSchema.parse(rawAccept);
 }
 
+export async function getRemoteUploadStatus(
+  ip: string,
+  port: number,
+  token: string,
+  fileId: string
+): Promise<NativeUploadStatusResult> {
+  return LocalDropNativeBridge.getUploadStatus(ip, port, token, fileId);
+}
+
+export async function setTransferForegroundState(
+  active: boolean,
+  title = 'LocalDrop transfer',
+  text = 'Waiting for connection'
+): Promise<void> {
+  await LocalDropNativeBridge.setTransferForegroundState(active, title, text).catch(() => undefined);
+}
+
 export async function uploadFilesForSession(
   params: {
     peer: DeviceInfo;
@@ -264,35 +292,61 @@ export async function uploadFilesForSession(
     resumeOffsets?: Record<string, number>;
   },
   accept: TransferAcceptResponse
-): Promise<void> {
-  if (!accept.accepted || !accept.token) return;
+): Promise<{ status: 'completed' | 'paused' | 'cancelled' | 'failed'; reason?: string | null }> {
+  if (!accept.accepted || !accept.token) {
+    return { status: 'failed', reason: accept.reason ?? 'Transfer not accepted' };
+  }
   const sessionId = accept.sessionId || accept.token.slice(0, 24);
+  if (params.files.length === 0) {
+    return { status: 'completed', reason: null };
+  }
 
   const { smallFiles, smallConcurrency, largeFiles } = buildTransferBatches(params.files);
+  let paused = false;
+  let cancelled = false;
+  let failedReason: string | null = null;
+  let pauseReason: string | null = null;
+
+  const shouldStop = () => paused || cancelled || failedReason !== null;
 
   const uploadOne = async (file: FileDescriptor) => {
+    if (shouldStop()) return;
     if (!file.uri) {
-      throw new Error(`Missing file URI for ${file.name}`);
+      failedReason = `Missing file URI for ${file.name}`;
+      return;
     }
-    await LocalDropNativeBridge.uploadFile({
-      ip: params.peer.ip,
-      port: params.peer.port,
-      sessionId,
-      token: accept.token,
-      fileId: file.id,
-      uriString: file.uri,
-      fileName: file.name,
-      totalBytes: file.size,
-      startOffset: params.resumeOffsets?.[file.id] ?? 0,
-    });
+    try {
+      const res: NativeUploadResult = await LocalDropNativeBridge.uploadFile({
+        ip: params.peer.ip,
+        port: params.peer.port,
+        sessionId,
+        token: accept.token,
+        fileId: file.id,
+        uriString: file.uri,
+        fileName: file.name,
+        totalBytes: file.size,
+        startOffset: params.resumeOffsets?.[file.id] ?? 0,
+      });
+      if (res.status === 'cancelled') {
+        cancelled = true;
+      } else if (res.status === 'paused') {
+        paused = true;
+        pauseReason = res.reason ?? 'Waiting for connection';
+      } else if (res.status === 'failed') {
+        failedReason = res.reason ?? 'Transfer failed';
+      }
+    } catch (e) {
+      paused = true;
+      pauseReason = e instanceof Error ? e.message : 'Waiting for connection';
+    }
   };
 
   // Send small files 3 to 6 in parallel to hide per-request RTT latency.
-  if (smallFiles.length > 0) {
+  if (smallFiles.length > 0 && !shouldStop()) {
     const queue = [...smallFiles];
     const workers: Promise<void>[] = [];
     const runSmallWorker = async () => {
-      while (queue.length > 0) {
+      while (queue.length > 0 && !shouldStop()) {
         const next = queue.shift();
         if (!next) continue;
         await uploadOne(next);
@@ -306,8 +360,14 @@ export async function uploadFilesForSession(
 
   // Send large files (>= 16 MB) one at a time so they saturate Wi-Fi and storage without contention.
   for (const largeFile of largeFiles) {
+    if (shouldStop()) break;
     await uploadOne(largeFile);
   }
+
+  if (cancelled) return { status: 'cancelled', reason: 'Cancelled' };
+  if (failedReason) return { status: 'failed', reason: failedReason };
+  if (paused) return { status: 'paused', reason: pauseReason ?? 'Waiting for connection' };
+  return { status: 'completed', reason: null };
 }
 
 export async function sendFilesToPeer(params: {

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Plus, QrCode, RefreshCw, ScanLine, Wifi } from 'lucide-react-native';
+import { Plus, QrCode, RefreshCw, ScanLine, ShieldAlert, Wifi } from 'lucide-react-native';
 import { DeviceIcon } from '../../src/components/DeviceIcon';
 import { ManualIpSheet } from '../../src/components/ManualIpSheet';
 import { QrScannerSheet } from '../../src/components/QrScannerSheet';
@@ -18,6 +18,9 @@ export default function DevicesScreen() {
   const styles = useMemo(() => createStyles(colors), [colors]);
   const peers = useLocalDropStore((s) => s.peers);
   const discovering = useLocalDropStore((s) => s.discovering);
+  const multicastLockHeld = useLocalDropStore((s) => s.multicastLockHeld);
+  const permissionsState = useLocalDropStore((s) => s.permissionsState);
+  const setPermissionsPromptOpen = useLocalDropStore((s) => s.setPermissionsPromptOpen);
   const refreshDiscovery = useLocalDropStore((s) => s.refreshDiscovery);
   const refreshLocalIps = useLocalDropStore((s) => s.refreshLocalIps);
   const setSelectedPeerId = useLocalDropStore((s) => s.setSelectedPeerId);
@@ -29,6 +32,21 @@ export default function DevicesScreen() {
   const [ipSheetOpen, setIpSheetOpen] = useState(false);
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const [showQrOpen, setShowQrOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await refreshDiscovery();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const hasLanIp = localIps.length > 0 && localIps[0] !== '0.0.0.0';
+  const showPermissionWarning =
+    !permissionsState.allGranted && permissionsState.items.length > 0;
 
   return (
     <View style={styles.root}>
@@ -44,18 +62,40 @@ export default function DevicesScreen() {
           <Text style={styles.enterIpText}>Enter IP address (port {PROTOCOL_PORT})</Text>
         </Pressable>
 
+        {showPermissionWarning && (
+          <Pressable
+            onPress={() => setPermissionsPromptOpen(true)}
+            style={styles.permissionBanner}
+            accessibilityRole="button"
+          >
+            <ShieldAlert size={18} color={colors.ink} strokeWidth={1.6} />
+            <View style={styles.flex1}>
+              <Text style={styles.permissionBannerTitle}>Permissions recommended</Text>
+              <Text style={styles.permissionBannerSub}>
+                Allow Nearby Wi-Fi devices and Notifications for reliable phone-to-phone discovery.
+              </Text>
+            </View>
+            <Text style={styles.permissionBannerAction}>Review</Text>
+          </Pressable>
+        )}
+
         <View style={styles.sectionHeader}>
           <View style={styles.flex1}>
             <Text style={styles.sectionTitle}>Nearby devices</Text>
             <Text style={styles.sectionSub}>
-              {MULTICAST_GROUP}:{DISCOVERY_PORT} · {discovering ? 'Listening on Wi-Fi' : 'Discovery stopped'}
+              {MULTICAST_GROUP}:{DISCOVERY_PORT} ·{' '}
+              {discovering
+                ? multicastLockHeld
+                  ? 'Listening on Wi-Fi / hotspot'
+                  : 'Listening on LAN'
+                : 'Discovery stopped'}
             </Text>
           </View>
           <Pressable
-            onPress={() => void refreshDiscovery()}
+            onPress={() => void handleRefresh()}
             style={styles.refreshBtn}
             accessibilityRole="button"
-            accessibilityLabel="Announce and refresh nearby devices"
+            accessibilityLabel="Refresh nearby devices"
           >
             <RefreshCw size={18} color={colors.ink} strokeWidth={1.5} />
           </Pressable>
@@ -66,12 +106,40 @@ export default function DevicesScreen() {
             <View style={styles.emptyIcon}>
               <Wifi size={22} color={colors.muted} strokeWidth={1.5} />
             </View>
-            <Text style={styles.emptyTitle}>
-              {discovering ? 'Searching for devices' : 'No devices found'}
-            </Text>
+            <Text style={styles.emptyTitle}>No devices found</Text>
             <Text style={styles.emptyBody}>
-              Open LocalDrop on another phone or computer on the same Wi-Fi or hotspot, or connect by IP above.
+              {hasLanIp
+                ? `Open LocalDrop on another phone or PC on the same Wi-Fi or mobile hotspot. If this network blocks multicast, scan the other device's QR code.`
+                : `Connect both phones to the same Wi-Fi or turn on a mobile hotspot, then tap Refresh or Scan QR.`}
             </Text>
+            {hasLanIp && (
+              <Text style={styles.emptyIpHint}>
+                Your address: {localIps.join(' · ')}
+              </Text>
+            )}
+
+            <View style={styles.emptyActions}>
+              <Pressable
+                onPress={() => void handleRefresh()}
+                style={({ pressed }) => [styles.emptyPrimaryBtn, pressed && { opacity: 0.85 }]}
+                accessibilityRole="button"
+                accessibilityLabel="Refresh discovery"
+              >
+                <RefreshCw size={16} color={colors.onInk} strokeWidth={1.75} />
+                <Text style={styles.emptyPrimaryText}>
+                  {refreshing ? 'Refreshing…' : 'Refresh'}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setQrScannerOpen(true)}
+                style={({ pressed }) => [styles.emptySecondaryBtn, pressed && { opacity: 0.85 }]}
+                accessibilityRole="button"
+                accessibilityLabel="Scan QR code"
+              >
+                <ScanLine size={16} color={colors.ink} strokeWidth={1.75} />
+                <Text style={styles.emptySecondaryText}>Scan QR</Text>
+              </Pressable>
+            </View>
           </View>
         ) : (
           <View style={styles.list}>
@@ -158,6 +226,20 @@ const createStyles = (colors: ThemeColors) =>
       gap: 8,
     },
     enterIpText: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+    permissionBanner: {
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+    },
+    permissionBannerTitle: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+    permissionBannerSub: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, marginTop: 2, lineHeight: 16 },
+    permissionBannerAction: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
     sectionHeader: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: 2 },
     sectionTitle: { fontFamily: fonts.medium, fontSize: 17, color: colors.ink },
     sectionSub: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'], marginTop: 2 },
@@ -172,8 +254,8 @@ const createStyles = (colors: ThemeColors) =>
     emptyCard: {
       borderRadius: radius.card,
       backgroundColor: colors.surface,
-      paddingHorizontal: 24,
-      paddingVertical: 36,
+      paddingHorizontal: 22,
+      paddingVertical: 30,
       alignItems: 'center',
       borderWidth: 1,
       borderColor: colors.border,
@@ -181,6 +263,46 @@ const createStyles = (colors: ThemeColors) =>
     emptyIcon: { width: 48, height: 48, borderRadius: radius.pill, backgroundColor: colors.white, alignItems: 'center', justifyContent: 'center' },
     emptyTitle: { fontFamily: fonts.medium, fontSize: 18, color: colors.ink, marginTop: 14 },
     emptyBody: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', marginTop: 6, lineHeight: 20 },
+    emptyIpHint: {
+      fontFamily: fonts.regular,
+      fontSize: 12,
+      color: colors.ink,
+      fontVariant: ['tabular-nums'],
+      textAlign: 'center',
+      marginTop: 10,
+    },
+    emptyActions: {
+      flexDirection: 'row',
+      gap: 10,
+      marginTop: 18,
+      width: '100%',
+    },
+    emptyPrimaryBtn: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      paddingHorizontal: 12,
+    },
+    emptyPrimaryText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    emptySecondaryBtn: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      borderRadius: radius.pill,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      paddingHorizontal: 12,
+    },
+    emptySecondaryText: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
     list: { gap: 10 },
     peerCard: {
       borderRadius: radius.card,

@@ -76,7 +76,7 @@ export const TransferCard: React.FC<TransferCardProps> = ({
       : transfer.status === 'receiving'
       ? 'Receiving'
       : transfer.status === 'paused'
-      ? 'Paused'
+      ? 'Waiting for connection'
       : transfer.status === 'failed'
       ? 'Failed'
       : transfer.status === 'cancelled'
@@ -186,7 +186,7 @@ export const TransferCard: React.FC<TransferCardProps> = ({
               : isQueued
               ? 'Waiting to start'
               : isPaused
-              ? 'Paused · resumable'
+              ? 'Waiting for connection'
               : isFailed
               ? 'Interrupted'
               : isCompleted

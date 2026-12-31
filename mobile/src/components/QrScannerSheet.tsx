@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Linking, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { X } from 'lucide-react-native';
 import { parseLocalDropQrPayload } from '../shared/protocol';
@@ -64,12 +64,22 @@ export function QrScannerSheet({ visible, onClose }: Props) {
 
           {!permission?.granted ? (
             <View style={styles.permissionCard}>
-              <Text style={styles.permissionText}>Camera access is needed to scan a LocalDrop QR code.</Text>
+              <Text style={styles.permissionText}>
+                Camera access lets you scan another device's LocalDrop QR code to connect directly over Wi-Fi or a hotspot without typing an IP address.
+              </Text>
               <Pressable
                 style={styles.permissionBtn}
-                onPress={() => void requestPermission()}
+                onPress={() => {
+                  if (permission?.canAskAgain === false) {
+                    void Linking.openSettings();
+                  } else {
+                    void requestPermission();
+                  }
+                }}
               >
-                <Text style={styles.permissionBtnText}>Allow camera</Text>
+                <Text style={styles.permissionBtnText}>
+                  {permission?.canAskAgain === false ? 'Open App Settings' : 'Allow camera'}
+                </Text>
               </Pressable>
             </View>
           ) : (

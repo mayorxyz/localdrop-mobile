@@ -12,6 +12,7 @@ import {
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { IncomingRequestSheet } from '../src/components/IncomingRequestSheet';
 import { IncomingStreamSheet } from '../src/components/IncomingStreamSheet';
+import { PermissionsSheet } from '../src/components/PermissionsSheet';
 import { useLocalDropStore } from '../src/store/useLocalDropStore';
 import { fonts, radius, ThemeColors } from '../src/theme/tokens';
 import { useTheme } from '../src/theme/useTheme';
@@ -93,6 +94,7 @@ export default function RootLayout() {
       <StatusNoticeBanner />
       <IncomingRequestSheet />
       <IncomingStreamSheet />
+      <PermissionsSheet />
     </SafeAreaProvider>
   );
 }

@@ -1,9 +1,17 @@
 package expo.modules.localdropnative
 
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
@@ -13,15 +21,51 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 class LocalDropNativeModule : Module() {
     private var server: LocalDropHttpServer? = null
     private var client: LocalDropHttpClient? = null
     private var discovery: LocalDropDiscovery? = null
     private var storage: LocalDropStorage? = null
+    private var appsHelper: LocalDropApps? = null
     private var wifiLock: LocalDropWifiLock? = null
     private var currentHttpPort: Int = LocalDropDiscovery.HTTP_PORT
     private val streamStopExecutor = Executors.newSingleThreadExecutor()
+    private val networkRefreshExecutor = Executors.newSingleThreadScheduledExecutor()
+    private var pendingNetworkRefresh: ScheduledFuture<*>? = null
+    private var networkMonitorsRegistered = false
+    private var lanNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiBroadcastReceiver: BroadcastReceiver? = null
+    @Volatile private var discoveryDesiredActive = false
+    @Volatile private var jsTransferForegroundActive = false
+    @Volatile private var jsTransferForegroundTitle = "LocalDrop transfer"
+    @Volatile private var jsTransferForegroundText = "Transfer in progress"
+
+    private fun syncTransferForegroundService() {
+        val ctx = appContext.reactContext?.applicationContext ?: return
+        val (inActive, inWaiting) = server?.getIncomingTransferSummary() ?: (0 to 0)
+        val outActive = client?.hasActiveUploads() == true
+        when {
+            inActive > 0 || outActive -> {
+                LocalDropTransferService.update(
+                    ctx,
+                    "LocalDrop transfer",
+                    "Transferring files on local network"
+                )
+            }
+            inWaiting > 0 || jsTransferForegroundActive -> {
+                val title = if (jsTransferForegroundActive) jsTransferForegroundTitle else "LocalDrop transfer"
+                val text = if (jsTransferForegroundActive) jsTransferForegroundText else "Waiting for connection"
+                LocalDropTransferService.update(ctx, title, text)
+            }
+            else -> {
+                LocalDropTransferService.stop(ctx)
+            }
+        }
+    }
 
     private val identityPrefs by lazy {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
@@ -95,9 +139,12 @@ class LocalDropNativeModule : Module() {
 
     private fun ensureClient(): LocalDropHttpClient {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
-        return client ?: LocalDropHttpClient(ctx, ensureWifiLock()) { event ->
-            sendEvent("onTransferProgress", event)
-        }.also { client = it }
+        return client ?: LocalDropHttpClient(
+            context = ctx,
+            wifiLock = ensureWifiLock(),
+            onProgress = { event -> sendEvent("onTransferProgress", event) },
+            onUploadActivityChanged = { syncTransferForegroundService() }
+        ).also { client = it }
     }
 
     private fun ensureDiscovery(httpPort: Int): LocalDropDiscovery {
@@ -109,13 +156,138 @@ class LocalDropNativeModule : Module() {
             discoveryPort = LocalDropDiscovery.DISCOVERY_PORT,
             httpPort = httpPort,
             onPeerDiscovered = { payload -> sendEvent("onPeerDiscovered", payload) },
-            onPeerLost = { payload -> sendEvent("onPeerLost", payload) }
+            onPeerLost = { payload -> sendEvent("onPeerLost", payload) },
+            onNetworkInterfacesChanged = { scheduleNetworkRefresh(dropNonSticky = true) }
         ).also { discovery = it }
+    }
+
+    @Synchronized
+    private fun registerNetworkMonitors() {
+        if (networkMonitorsRegistered) return
+        val ctx = appContext.reactContext?.applicationContext ?: return
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+        if (cm != null) {
+            val lanCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scheduleNetworkRefresh(dropNonSticky = true)
+                }
+
+                override fun onLost(network: Network) {
+                    scheduleNetworkRefresh(dropNonSticky = true)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    scheduleNetworkRefresh(dropNonSticky = false)
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    scheduleNetworkRefresh(dropNonSticky = true)
+                }
+            }
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build()
+            runCatching {
+                cm.registerNetworkCallback(request, lanCb)
+                lanNetworkCallback = lanCb
+            }
+
+            val defaultCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scheduleNetworkRefresh(dropNonSticky = false)
+                }
+
+                override fun onLost(network: Network) {
+                    scheduleNetworkRefresh(dropNonSticky = false)
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    scheduleNetworkRefresh(dropNonSticky = false)
+                }
+            }
+            runCatching {
+                cm.registerDefaultNetworkCallback(defaultCb)
+                defaultNetworkCallback = defaultCb
+            }
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                scheduleNetworkRefresh(dropNonSticky = true)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            @Suppress("DEPRECATION")
+            addAction(ConnectivityManager.CONNECTIVITY_ACTION)
+            addAction("android.net.wifi.WIFI_AP_STATE_CHANGED")
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                ctx.registerReceiver(receiver, filter)
+            }
+            wifiBroadcastReceiver = receiver
+        }
+        networkMonitorsRegistered = true
+    }
+
+    @Synchronized
+    private fun unregisterNetworkMonitors() {
+        pendingNetworkRefresh?.cancel(false)
+        pendingNetworkRefresh = null
+        val ctx = appContext.reactContext?.applicationContext
+        val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        lanNetworkCallback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        lanNetworkCallback = null
+        defaultNetworkCallback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        defaultNetworkCallback = null
+        wifiBroadcastReceiver?.let { receiver -> runCatching { ctx?.unregisterReceiver(receiver) } }
+        wifiBroadcastReceiver = null
+        networkMonitorsRegistered = false
+    }
+
+    private fun scheduleNetworkRefresh(dropNonSticky: Boolean) {
+        synchronized(networkRefreshExecutor) {
+            pendingNetworkRefresh?.cancel(false)
+            pendingNetworkRefresh = networkRefreshExecutor.schedule({
+                runCatching {
+                    val disc = discovery
+                    if (discoveryDesiredActive && disc != null) {
+                        disc.restart(dropNonStickyPeers = dropNonSticky)
+                    }
+                    emitCurrentServerState()
+                }
+            }, 350, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun emitCurrentServerState() {
+        val ips = runCatching { ensureClient().getLocalWifiIps() }.getOrDefault(emptyList())
+        val ip = ips.firstOrNull() ?: "0.0.0.0"
+        val isRunning = server?.isRunning() == true
+        sendEvent(
+            "onServerState",
+            mapOf("running" to isRunning, "localIp" to ip, "localIps" to ips, "port" to currentHttpPort)
+        )
     }
 
     private fun ensureStorage(): LocalDropStorage {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
         return storage ?: LocalDropStorage(ctx).also { storage = it }
+    }
+
+    private fun ensureApps(): LocalDropApps {
+        val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+        LocalDropInstallReceiver.currentActivityProvider = { appContext.currentActivity }
+        LocalDropInstallReceiver.onInstallEvent = { payload ->
+            sendEvent("onInstallStatus", payload)
+        }
+        return appsHelper ?: LocalDropApps(ctx.applicationContext).also { appsHelper = it }
     }
 
     override fun definition() = ModuleDefinition {
@@ -130,7 +302,8 @@ class LocalDropNativeModule : Module() {
             "onSaveLocationChanged",
             "onIncomingStreamRequest",
             "onStreamState",
-            "onStreamStopped"
+            "onStreamStopped",
+            "onInstallStatus"
         )
 
         AsyncFunction("getLocalDeviceId") {
@@ -246,11 +419,13 @@ class LocalDropNativeModule : Module() {
                             "reason" to reason
                         )
                     )
-                }
+                },
+                onTransferActivityChanged = { syncTransferForegroundService() }
             ).also { server = it }
 
             httpServer.updateDeviceName(activeName)
             val ok = httpServer.start()
+            registerNetworkMonitors()
             val ips = ensureClient().getLocalWifiIps()
             val ip = ips.firstOrNull() ?: "0.0.0.0"
             sendEvent(
@@ -261,7 +436,11 @@ class LocalDropNativeModule : Module() {
         }
 
         AsyncFunction("stopServer") {
-            appContext.reactContext?.let { LocalDropStreamService.stop(it) }
+            jsTransferForegroundActive = false
+            appContext.reactContext?.let {
+                LocalDropStreamService.stop(it.applicationContext)
+                LocalDropTransferService.stop(it.applicationContext)
+            }
             server?.stop()
             server = null
             val ips = ensureClient().getLocalWifiIps()
@@ -277,17 +456,62 @@ class LocalDropNativeModule : Module() {
             currentHttpPort = safeHttpPort
             val activeName = deviceName.trim().take(32).ifEmpty { resolvedDeviceName() }
             cachedDeviceName = activeName
+            discoveryDesiredActive = true
+            registerNetworkMonitors()
             val disc = ensureDiscovery(safeHttpPort)
             disc.updateDeviceName(activeName)
             disc.start()
         }
 
         AsyncFunction("stopDiscovery") {
+            discoveryDesiredActive = false
             discovery?.stop()
         }
 
+        AsyncFunction("restartDiscovery").Coroutine {
+            withContext(Dispatchers.IO) {
+                discoveryDesiredActive = true
+                registerNetworkMonitors()
+                val disc = ensureDiscovery(currentHttpPort)
+                disc.updateDeviceName(resolvedDeviceName())
+                val started = disc.restart(dropNonStickyPeers = false)
+                val ips = ensureClient().getLocalWifiIps()
+                val ip = ips.firstOrNull() ?: "0.0.0.0"
+                sendEvent(
+                    "onServerState",
+                    mapOf(
+                        "running" to (server?.isRunning() == true),
+                        "localIp" to ip,
+                        "localIps" to ips,
+                        "port" to currentHttpPort
+                    )
+                )
+                mapOf(
+                    "discovering" to started,
+                    "multicastLockHeld" to disc.isMulticastLockHeld(),
+                    "localIp" to ip,
+                    "localIps" to ips
+                )
+            }
+        }
+
+        AsyncFunction("getDiscoveryStatus") {
+            val ips = runCatching { ensureClient().getLocalWifiIps() }.getOrDefault(emptyList())
+            mapOf(
+                "discovering" to discoveryDesiredActive,
+                "multicastLockHeld" to (discovery?.isMulticastLockHeld() == true),
+                "localIp" to (ips.firstOrNull() ?: "0.0.0.0"),
+                "localIps" to ips
+            )
+        }
+
         AsyncFunction("announceNow") {
-            discovery?.announceNow()
+            val disc = discovery
+            if (disc != null && discoveryDesiredActive) {
+                disc.announceNow()
+            } else if (discoveryDesiredActive) {
+                ensureDiscovery(currentHttpPort).start()
+            }
         }
 
         AsyncFunction("updateDeviceName") { name: String ->
@@ -359,6 +583,19 @@ class LocalDropNativeModule : Module() {
             }
         }
 
+        AsyncFunction("getUploadStatus").Coroutine { ip: String, port: Int, token: String, fileId: String ->
+            withContext(Dispatchers.IO) {
+                ensureClient().getUploadStatus(ip, port, token, fileId)
+            }
+        }
+
+        AsyncFunction("setTransferForegroundState") { active: Boolean, title: String, text: String ->
+            jsTransferForegroundActive = active
+            jsTransferForegroundTitle = title.ifBlank { "LocalDrop transfer" }
+            jsTransferForegroundText = text.ifBlank { "Waiting for connection" }
+            syncTransferForegroundService()
+        }
+
         AsyncFunction("uploadFile").Coroutine { params: Map<String, Any?> ->
             val ip = params["ip"] as? String
                 ?: throw IllegalArgumentException("Missing peer IP")
@@ -392,10 +629,37 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("cancelSession").Coroutine { ip: String, port: Int, sessionId: String, token: String ->
-            server?.cancelLocalSession(sessionId)
+        AsyncFunction("cancelSession").Coroutine { ip: String, port: Int, sessionId: String, token: String, fileId: String? ->
+            val cleanFileId = fileId?.trim().orEmpty()
+            if (cleanFileId.isNotEmpty()) {
+                server?.cancelLocalFile(sessionId, cleanFileId)
+            } else {
+                server?.cancelLocalSession(sessionId)
+            }
             withContext(Dispatchers.IO) {
-                ensureClient().cancelSession(ip, port, sessionId, token)
+                ensureClient().cancelSession(ip, port, sessionId, token, cleanFileId.ifEmpty { null })
+            }
+        }
+
+        AsyncFunction("getInstalledApps").Coroutine {
+            withContext(Dispatchers.IO) {
+                ensureApps().listInstalledApps()
+            }
+        }
+
+        AsyncFunction("prepareAppArchive").Coroutine { packageName: String ->
+            withContext(Dispatchers.IO) {
+                ensureApps().prepareAppArchive(packageName)
+            }
+        }
+
+        AsyncFunction("canRequestPackageInstalls") {
+            ensureApps().canRequestPackageInstalls()
+        }
+
+        AsyncFunction("installPackage").Coroutine { savedUri: String?, savedPath: String?, fileName: String? ->
+            withContext(Dispatchers.IO) {
+                ensureApps().installPackage(savedUri, savedPath, fileName, appContext.currentActivity)
             }
         }
 
@@ -618,8 +882,16 @@ class LocalDropNativeModule : Module() {
         }
 
         OnDestroy {
+            discoveryDesiredActive = false
+            unregisterNetworkMonitors()
             LocalDropStreamService.onStopRequested = null
-            appContext.reactContext?.let { LocalDropStreamService.stop(it.applicationContext) }
+            LocalDropInstallReceiver.currentActivityProvider = null
+            LocalDropInstallReceiver.onInstallEvent = null
+            jsTransferForegroundActive = false
+            appContext.reactContext?.let {
+                LocalDropStreamService.stop(it.applicationContext)
+                LocalDropTransferService.stop(it.applicationContext)
+            }
             discovery?.destroy()
             discovery = null
             server?.stop()
@@ -627,7 +899,9 @@ class LocalDropNativeModule : Module() {
             wifiLock?.forceRelease()
             wifiLock = null
             storage = null
+            appsHelper = null
             streamStopExecutor.shutdownNow()
+            networkRefreshExecutor.shutdownNow()
         }
     }
 }

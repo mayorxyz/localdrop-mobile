@@ -35,6 +35,7 @@ data class LocalDropSaveLocation(
 data class LocalDropSavedFile(
     val displayPath: String,
     val displayName: String,
+    val contentUri: String? = null,
     val fallbackLocation: LocalDropSaveLocation? = null
 )
 
@@ -382,7 +383,11 @@ class LocalDropStorage(private val context: Context) {
             } else {
                 "$label / $uniqueName"
             }
-            return LocalDropSavedFile(displayPath = displayPath, displayName = uniqueName)
+            return LocalDropSavedFile(
+                displayPath = displayPath,
+                displayName = uniqueName,
+                contentUri = itemUri.toString()
+            )
         } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(resolver, itemUri) }
             throw e
@@ -475,7 +480,11 @@ class LocalDropStorage(private val context: Context) {
                 partFile.deleteOnExit()
             }
             val displayPath = "/storage/emulated/0/$relativeDir$uniqueName"
-            return LocalDropSavedFile(displayPath = displayPath, displayName = uniqueName)
+            return LocalDropSavedFile(
+                displayPath = displayPath,
+                displayName = uniqueName,
+                contentUri = itemUri.toString()
+            )
         } catch (e: Exception) {
             runCatching { resolver.delete(itemUri, null, null) }
             throw e
@@ -562,7 +571,8 @@ class LocalDropStorage(private val context: Context) {
         }
         return LocalDropSavedFile(
             displayPath = finalFile.absolutePath,
-            displayName = finalFile.name
+            displayName = finalFile.name,
+            contentUri = Uri.fromFile(finalFile).toString()
         )
     }
 

@@ -34,7 +34,7 @@ export function TopSCurveHeader({ title }: Props) {
         </View>
 
         <Svg width={48} height={46} viewBox="0 0 48 46" style={styles.svg}>
-          <Path d="M 0 0 C 18 0, 20 40, 48 40 L 48 46 L 0 46 Z" fill={colors.bg} />
+          <Path d="M 0 0 C 20 0, 22 40, 48 40 L 48 46 L 0 46 Z" fill={colors.bg} />
         </Svg>
 
         <View style={styles.baseline} />
@@ -68,10 +68,9 @@ const createStyles = (colors: ThemeColors) =>
       height: 46,
       backgroundColor: colors.bg,
       paddingLeft: 20,
-      paddingRight: 16,
-      paddingTop: 8,
+      paddingRight: 10,
+      paddingTop: 6,
       justifyContent: 'center',
-      borderTopRightRadius: 22,
     },
     title: {
       fontFamily: fonts.medium,
@@ -79,12 +78,12 @@ const createStyles = (colors: ThemeColors) =>
       color: colors.ink,
     },
     svg: {
-      marginLeft: -1,
+      marginLeft: -2,
     },
     baseline: {
       flex: 1,
       height: 6,
       backgroundColor: colors.bg,
-      marginLeft: -1,
+      marginLeft: -2,
     },
   });

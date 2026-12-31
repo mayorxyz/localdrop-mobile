@@ -45,7 +45,8 @@ class LocalDropDiscovery(
     private val discoveryPort: Int = DISCOVERY_PORT,
     private val httpPort: Int = HTTP_PORT,
     private val onPeerDiscovered: (Map<String, Any?>) -> Unit,
-    private val onPeerLost: (Map<String, Any?>) -> Unit
+    private val onPeerLost: (Map<String, Any?>) -> Unit,
+    private val onNetworkInterfacesChanged: () -> Unit = {}
 ) {
     companion object {
         const val APP_ID = "droplink"
@@ -70,12 +71,17 @@ class LocalDropDiscovery(
     private val peers = ConcurrentHashMap<String, DiscoveredPeerEntry>()
     private val allowedWireTypes = setOf("pc", "mobile")
 
+    @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastSocket: MulticastSocket? = null
     private var sendSocket: DatagramSocket? = null
     private var scheduler: ScheduledExecutorService? = null
     private val listenerExecutor = Executors.newSingleThreadExecutor()
     private val replyExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var lastInterfaceSignature: String = ""
+
+    fun isMulticastLockHeld(): Boolean = multicastLock?.isHeld == true
 
     fun updateDeviceName(name: String) {
         val cleaned = name.trim().take(32)
@@ -87,17 +93,22 @@ class LocalDropDiscovery(
         }
     }
 
-    fun start(): Boolean {
+    @Synchronized
+    fun start(preservePeers: Boolean = false): Boolean {
         if (running.getAndSet(true)) return true
         return try {
             acquireMulticastLock()
             val group = InetAddress.getByName(MULTICAST_GROUP)
             val mSocket = MulticastSocket(null).apply {
                 reuseAddress = true
+                broadcast = true
                 soTimeout = 1_500
+                timeToLive = 4
                 bind(InetSocketAddress(discoveryPort))
             }
-            joinAllActiveInterfaces(mSocket, group)
+            val ifaces = activeIpv4Interfaces()
+            lastInterfaceSignature = computeInterfaceSignature(ifaces)
+            joinAllActiveInterfaces(mSocket, group, ifaces)
             multicastSocket = mSocket
 
             sendSocket = DatagramSocket().apply {
@@ -115,12 +126,29 @@ class LocalDropDiscovery(
             exec.scheduleAtFixedRate({ sweepSilentPeers() }, SWEEP_INTERVAL_MS, SWEEP_INTERVAL_MS, TimeUnit.MILLISECONDS)
             true
         } catch (_: Exception) {
-            stop()
+            stop(clearPeers = !preservePeers)
             false
         }
     }
 
-    fun stop() {
+    @Synchronized
+    fun restart(dropNonStickyPeers: Boolean = false): Boolean {
+        if (dropNonStickyPeers) {
+            val iterator = peers.entries.iterator()
+            while (iterator.hasNext()) {
+                val (id, entry) = iterator.next()
+                if (!entry.sticky) {
+                    iterator.remove()
+                    onPeerLost(mapOf("id" to id, "ip" to entry.ip))
+                }
+            }
+        }
+        stop(clearPeers = false)
+        return start(preservePeers = true)
+    }
+
+    @Synchronized
+    fun stop(clearPeers: Boolean = true) {
         running.set(false)
         scheduler?.shutdownNow()
         scheduler = null
@@ -137,11 +165,14 @@ class LocalDropDiscovery(
         }
         sendSocket = null
         releaseMulticastLock()
-        peers.clear()
+        if (clearPeers) {
+            peers.clear()
+            lastInterfaceSignature = ""
+        }
     }
 
     fun destroy() {
-        stop()
+        stop(clearPeers = true)
         listenerExecutor.shutdownNow()
         replyExecutor.shutdownNow()
     }
@@ -191,16 +222,20 @@ class LocalDropDiscovery(
         "lastSeenMs" to entry.lastSeenMs.toDouble()
     )
 
+    @Synchronized
     private fun acquireMulticastLock() {
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
         val lock = multicastLock ?: wifiManager.createMulticastLock("localdrop:MulticastLock").apply {
             setReferenceCounted(false)
         }.also { multicastLock = it }
-        if (!lock.isHeld) {
-            lock.acquire()
+        runCatching {
+            if (!lock.isHeld) {
+                lock.acquire()
+            }
         }
     }
 
+    @Synchronized
     private fun releaseMulticastLock() {
         try {
             multicastLock?.let { lock ->
@@ -214,13 +249,25 @@ class LocalDropDiscovery(
 
     private fun activeIpv4Interfaces(): List<NetworkInterface> {
         val result = mutableListOf<NetworkInterface>()
-        val all = NetworkInterface.getNetworkInterfaces() ?: return result
+        val all = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return result
         for (intf in all) {
             try {
                 if (!intf.isUp || intf.isLoopback) continue
+                val name = intf.name.lowercase()
+                if (name.startsWith("rmnet") ||
+                    name.startsWith("ccmni") ||
+                    name.startsWith("pdp") ||
+                    name.startsWith("clat") ||
+                    name.startsWith("v4-rmnet") ||
+                    name.startsWith("tun") ||
+                    name.startsWith("ppp") ||
+                    name.startsWith("dummy")
+                ) {
+                    continue
+                }
                 val hasIpv4 = intf.interfaceAddresses.any { ia ->
                     val addr = ia.address
-                    addr is Inet4Address && !addr.isLoopbackAddress
+                    addr is Inet4Address && !addr.isLoopbackAddress && !addr.isMulticastAddress && !addr.isAnyLocalAddress
                 }
                 if (hasIpv4) result.add(intf)
             } catch (_: Exception) {
@@ -230,12 +277,30 @@ class LocalDropDiscovery(
         return result
     }
 
-    private fun joinAllActiveInterfaces(socket: MulticastSocket, group: InetAddress) {
-        for (intf in activeIpv4Interfaces()) {
+    private fun computeInterfaceSignature(interfaces: List<NetworkInterface>): String {
+        val parts = mutableListOf<String>()
+        for (intf in interfaces) {
+            for (ia in intf.interfaceAddresses) {
+                val addr = ia.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    parts.add("${intf.name}=${addr.hostAddress}")
+                }
+            }
+        }
+        parts.sort()
+        return parts.joinToString("|")
+    }
+
+    private fun joinAllActiveInterfaces(
+        socket: MulticastSocket,
+        group: InetAddress,
+        interfaces: List<NetworkInterface> = activeIpv4Interfaces()
+    ) {
+        for (intf in interfaces) {
             try {
                 socket.joinGroup(InetSocketAddress(group, discoveryPort), intf)
             } catch (_: Exception) {
-                // interface may reject multicast (e.g. cellular or certain hotspots)
+                // interface may reject multicast (e.g. certain hotspot drivers)
             }
         }
     }
@@ -265,19 +330,29 @@ class LocalDropDiscovery(
 
     private fun safeBroadcast() {
         if (!running.get()) return
+        if (!isMulticastLockHeld()) {
+            acquireMulticastLock()
+        }
         val bytes = buildAnnouncementBytes(isReply = false)
         val mSocket = multicastSocket
         val bSocket = sendSocket
         val group = runCatching { InetAddress.getByName(MULTICAST_GROUP) }.getOrNull() ?: return
         val limitedBroadcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
 
+        val ifaces = activeIpv4Interfaces()
+        val sig = computeInterfaceSignature(ifaces)
+        if (sig != lastInterfaceSignature) {
+            lastInterfaceSignature = sig
+            onNetworkInterfacesChanged()
+        }
+
         // Re-join any newly brought-up interfaces (e.g. hotspot toggled on)
         if (mSocket != null) {
-            joinAllActiveInterfaces(mSocket, group)
+            joinAllActiveInterfaces(mSocket, group, ifaces)
         }
 
         val sentBroadcasts = HashSet<String>()
-        for (intf in activeIpv4Interfaces()) {
+        for (intf in ifaces) {
             if (mSocket != null) {
                 runCatching {
                     mSocket.networkInterface = intf
@@ -288,7 +363,11 @@ class LocalDropDiscovery(
                 for (ia in intf.interfaceAddresses) {
                     val addr = ia.address
                     if (addr !is Inet4Address || addr.isLoopbackAddress) continue
-                    val broadcast = ia.broadcast ?: computeSubnetBroadcast(addr, ia.networkPrefixLength) ?: continue
+                    val fallbackPrefix: Short = if (addr.isSiteLocalAddress) 24 else ia.networkPrefixLength
+                    val broadcast = ia.broadcast
+                        ?: computeSubnetBroadcast(addr, ia.networkPrefixLength)
+                        ?: computeSubnetBroadcast(addr, fallbackPrefix)
+                        ?: continue
                     val key = broadcast.hostAddress ?: continue
                     if (sentBroadcasts.add(key)) {
                         runCatching {
@@ -337,7 +416,7 @@ class LocalDropDiscovery(
                 if (packet.length <= 0 || packet.length > MAX_PACKET_BYTES) continue
                 val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                 val senderAddr = packet.address ?: continue
-                val senderIp = senderAddr.hostAddress ?: continue
+                val senderIp = (senderAddr.hostAddress ?: continue).removePrefix("::ffff:")
                 handleIncomingAnnouncement(text, senderIp, senderAddr)
             } catch (_: Exception) {
                 // timeout or closed socket

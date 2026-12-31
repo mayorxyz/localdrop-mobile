@@ -22,6 +22,7 @@ export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 export const PROGRESS_THROTTLE_HZ = 4;
 export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
 export const STREAM_REQUEST_TIMEOUT_MS = 30_000;
+export const TRANSFER_TOKEN_EXPIRY_MS = 10 * 60 * 1000;
 
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -135,6 +136,13 @@ export const TransferAcceptResponseSchema = z.object({
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
 
+export const UploadStatusResponseSchema = z.object({
+  received: z.number().int().nonnegative(),
+  completed: z.boolean().optional().default(false),
+  size: z.number().int().nonnegative().optional(),
+});
+export type UploadStatusResponse = z.infer<typeof UploadStatusResponseSchema>;
+
 export const TransferDirectionSchema = z.enum(['sent', 'received']);
 export type TransferDirection = z.infer<typeof TransferDirectionSchema>;
 
@@ -158,12 +166,14 @@ export type SpeedSample = z.infer<typeof SpeedSampleSchema>;
 export const TransferRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
-  token: z.string().optional(),
+  fileId: z.string().min(1).max(64).optional(),
+  token: z.string().max(256).optional(),
   direction: TransferDirectionSchema,
   status: TransferStatusSchema,
   peer: DeviceInfoSchema,
   files: z.array(FileDescriptorSchema).min(1),
   folder: FolderDescriptorSchema.optional(),
+  completedFileCount: z.number().int().nonnegative().optional(),
   totalBytes: z.number().int().nonnegative(),
   transferredBytes: z.number().int().nonnegative(),
   speedBytesPerSec: z.number().nonnegative(),
@@ -172,11 +182,95 @@ export const TransferRecordSchema = z.object({
   timestampLabel: z.string(),
   errorMessage: z.string().optional(),
   savedPath: z.string().optional(),
+  savedUri: z.string().optional(),
+  disconnectedAtMs: z.number().nonnegative().optional(),
   speedHistory: z.array(SpeedSampleSchema),
   resumable: z.boolean().default(true),
   verifiedSha256: z.boolean().default(false),
 });
 export type TransferRecord = z.infer<typeof TransferRecordSchema>;
+
+export function isInstallablePackageFileName(fileName: string): boolean {
+  const lower = fileName.trim().toLowerCase();
+  return lower.endsWith('.apk') || lower.endsWith('.apks');
+}
+
+export interface TransferRowGroup<T extends FileDescriptor = FileDescriptor> {
+  kind: 'file' | 'folder';
+  key: string;
+  files: T[];
+  folder?: FolderDescriptor;
+  totalBytes: number;
+}
+
+/**
+ * Splits a selected or incoming batch into individual per-file rows while keeping
+ * each folder grouped as a single row.
+ */
+export function groupTransferFilesIntoRows<T extends FileDescriptor>(
+  files: readonly T[],
+  folders?: readonly FolderDescriptor[]
+): TransferRowGroup<T>[] {
+  const folderMetaById = new Map<string, FolderDescriptor>();
+  if (folders) {
+    for (const fld of folders) {
+      folderMetaById.set(fld.id, fld);
+    }
+  }
+
+  const folderBuckets = new Map<string, T[]>();
+  const rows: TransferRowGroup<T>[] = [];
+  const emittedFolders = new Set<string>();
+
+  for (const file of files) {
+    const fldId = file.folderId?.trim();
+    if (fldId) {
+      const bucket = folderBuckets.get(fldId);
+      if (bucket) {
+        bucket.push(file);
+      } else {
+        folderBuckets.set(fldId, [file]);
+      }
+    }
+  }
+
+  for (const file of files) {
+    const fldId = file.folderId?.trim();
+    if (fldId) {
+      if (emittedFolders.has(fldId)) continue;
+      emittedFolders.add(fldId);
+      const folderFiles = folderBuckets.get(fldId) ?? [file];
+      const totalBytes = folderFiles.reduce((sum, item) => sum + item.size, 0);
+      const meta = folderMetaById.get(fldId);
+      const inferredName =
+        meta?.name ||
+        (file.relativePath && file.relativePath.includes('/')
+          ? file.relativePath.split('/')[0]
+          : 'Folder');
+      rows.push({
+        kind: 'folder',
+        key: `folder::${fldId}`,
+        files: folderFiles,
+        folder: {
+          id: fldId,
+          name: inferredName,
+          fileCount: meta?.fileCount ?? folderFiles.length,
+          totalSize: meta?.totalSize ?? totalBytes,
+        },
+        totalBytes,
+      });
+    } else {
+      rows.push({
+        kind: 'file',
+        key: `file::${file.id}`,
+        files: [file],
+        totalBytes: file.size,
+      });
+    }
+  }
+
+  return rows;
+}
 
 export const ManualIpInputSchema = z.object({
   ip: z.string().trim().regex(IPV4_REGEX, 'Enter a valid local IPv4 address'),
