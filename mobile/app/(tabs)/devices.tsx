@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Plus, RefreshCw, Wifi } from 'lucide-react-native';
+import { Plus, QrCode, RefreshCw, ScanLine, Wifi } from 'lucide-react-native';
 import { DeviceIcon } from '../../src/components/DeviceIcon';
 import { ManualIpSheet } from '../../src/components/ManualIpSheet';
+import { QrScannerSheet } from '../../src/components/QrScannerSheet';
+import { ShowQrSheet } from '../../src/components/ShowQrSheet';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
 import { MULTICAST_GROUP, PROTOCOL_PORT } from '../../src/shared/protocol';
 import { useLocalDropStore } from '../../src/store/useLocalDropStore';
@@ -15,7 +17,13 @@ export default function DevicesScreen() {
   const discovering = useLocalDropStore((s) => s.discovering);
   const refreshDiscovery = useLocalDropStore((s) => s.refreshDiscovery);
   const setSelectedPeerId = useLocalDropStore((s) => s.setSelectedPeerId);
+  const localIp = useLocalDropStore((s) => s.localIp);
+  const localPort = useLocalDropStore((s) => s.localPort);
+  const localDeviceId = useLocalDropStore((s) => s.localDeviceId);
+  const localDeviceName = useLocalDropStore((s) => s.localDeviceName);
   const [ipSheetOpen, setIpSheetOpen] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [showQrOpen, setShowQrOpen] = useState(false);
 
   return (
     <View style={styles.root}>
@@ -88,22 +96,52 @@ export default function DevicesScreen() {
             ))}
           </View>
         )}
+
+        <View style={styles.connectionActions}>
+          <Pressable
+            onPress={() => setQrScannerOpen(true)}
+            style={styles.connectionAction}
+            accessibilityRole="button"
+            accessibilityLabel="Scan a QR code"
+          >
+            <ScanLine size={18} color={colors.ink} strokeWidth={1.5} />
+            <Text style={styles.connectionActionText}>Scan QR</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setShowQrOpen(true)}
+            style={styles.connectionAction}
+            accessibilityRole="button"
+            accessibilityLabel="Show your QR code"
+          >
+            <QrCode size={18} color={colors.ink} strokeWidth={1.5} />
+            <Text style={styles.connectionActionText}>Show QR</Text>
+          </Pressable>
+        </View>
       </ScrollView>
 
       <ManualIpSheet visible={ipSheetOpen} onClose={() => setIpSheetOpen(false)} />
+      <QrScannerSheet visible={qrScannerOpen} onClose={() => setQrScannerOpen(false)} />
+      <ShowQrSheet
+        visible={showQrOpen}
+        onClose={() => setShowQrOpen(false)}
+        localIp={localIp}
+        localPort={localPort}
+        localDeviceId={localDeviceId}
+        localDeviceName={localDeviceName}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
-  scroll: { padding: 16, gap: 14, paddingBottom: 28 },
+  scroll: { paddingHorizontal: 20, paddingTop: 8, paddingBottom: 100, gap: 16 },
   enterIpBtn: {
-    minHeight: 56,
-    borderRadius: radius.card,
+    minHeight: TOUCH_TARGET_MIN,
+    borderRadius: radius.pill,
     backgroundColor: colors.white,
     borderWidth: 1,
-    borderColor: 'rgba(58,58,54,0.16)',
+    borderColor: 'rgba(58,58,54,0.12)',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -155,4 +193,18 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   sendShortcutText: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+  connectionActions: { flexDirection: 'row', gap: 10 },
+  connectionAction: {
+    flex: 1,
+    minHeight: TOUCH_TARGET_MIN,
+    borderRadius: radius.pill,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: 'rgba(58,58,54,0.12)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  connectionActionText: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
 });
