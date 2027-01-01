@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { Stack } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import { X } from 'lucide-react-native';
 import {
   Outfit_300Light,
@@ -62,9 +62,16 @@ function StatusNoticeBanner() {
 }
 
 export default function RootLayout() {
+  const router = useRouter();
   const initNative = useLocalDropStore((s) => s.initNative);
   const shutdownNative = useLocalDropStore((s) => s.shutdownNative);
+  const sharedIntentSeq = useLocalDropStore((s) => s.sharedIntentSeq);
   const { colors } = useTheme();
+
+  useEffect(() => {
+    if (sharedIntentSeq <= 0) return;
+    router.push('/(tabs)/send');
+  }, [sharedIntentSeq, router]);
 
   const [fontsLoaded] = useFonts({
     Outfit_300Light,

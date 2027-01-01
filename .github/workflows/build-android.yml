@@ -76,9 +76,20 @@ jobs:
             exit 1
           }
 
-      - name: Prebuild Android project (clean)
-        working-directory: mobile
-        run: npx expo prebuild --platform android --clean
+      - name: Verify checked-in AndroidManifest preserves share intent filters
+        run: |
+          MANIFEST="mobile/android/app/src/main/AndroidManifest.xml"
+          for ACTION in android.intent.action.SEND android.intent.action.SEND_MULTIPLE; do
+            if ! grep -q "$ACTION" "$MANIFEST"; then
+              echo "::error::$MANIFEST is missing $ACTION"
+              exit 1
+            fi
+          done
+          if ! grep -q 'android.intent.category.DEFAULT' "$MANIFEST" || ! grep -q 'android:mimeType="\*/\*"' "$MANIFEST"; then
+            echo "::error::$MANIFEST is missing DEFAULT category or */* mimeType for share intent filter."
+            exit 1
+          fi
+          echo "Confirmed: checked-in AndroidManifest.xml declares SEND/SEND_MULTIPLE share filters."
 
       - name: Confirm release buildType uses debug keystore (testing only)
         working-directory: mobile/android
@@ -183,28 +194,48 @@ jobs:
             echo "::warning::Release APK certificate DN did not match 'Android Debug'; inspect printed certs above."
           fi
 
-          # Inspect merged manifest with apkanalyzer and fail if SEND/SEND_MULTIPLE intent filters are missing
+          # Inspect merged manifest with apkanalyzer (or aapt/aapt2 fallback) and fail if
+          # SEND/SEND_MULTIPLE intent filters are missing from the packaged APK.
+          MANIFEST_XML=""
           APKANALYZER="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
           if [ ! -x "$APKANALYZER" ]; then
-            APKANALYZER="$(find "$ANDROID_HOME" -name apkanalyzer -type f | head -n 1)"
+            APKANALYZER="$(find "$ANDROID_HOME" -name apkanalyzer -type f 2>/dev/null | head -n 1)"
           fi
-          if [ -z "$APKANALYZER" ] || [ ! -x "$APKANALYZER" ]; then
-            echo "::error::apkanalyzer not found under ANDROID_HOME"
+          if [ -n "$APKANALYZER" ] && [ -x "$APKANALYZER" ]; then
+            echo "Inspecting merged manifest with apkanalyzer: $APKANALYZER"
+            MANIFEST_XML="$("$APKANALYZER" manifest print "$APK_PATH")"
+          else
+            AAPT2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1)"
+            AAPT="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt -type f 2>/dev/null | sort -V | tail -n 1)"
+            if [ -n "$AAPT2" ] && [ -x "$AAPT2" ]; then
+              echo "apkanalyzer unavailable; inspecting merged manifest with aapt2: $AAPT2"
+              MANIFEST_XML="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK_PATH")"
+            elif [ -n "$AAPT" ] && [ -x "$AAPT" ]; then
+              echo "apkanalyzer unavailable; inspecting merged manifest with aapt: $AAPT"
+              MANIFEST_XML="$("$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml)"
+            else
+              echo "::error::Neither apkanalyzer nor aapt/aapt2 was found under ANDROID_HOME."
+              exit 1
+            fi
+          fi
+          echo "--- Merged AndroidManifest.xml (intent-filter proof) ---"
+          echo "$MANIFEST_XML" | grep -E "MainActivity|intent-filter|action|category|mimeType|exported" || true
+          echo "--------------------------------------------------------"
+          for ACTION in android.intent.action.SEND android.intent.action.SEND_MULTIPLE; do
+            if ! echo "$MANIFEST_XML" | grep -q "$ACTION"; then
+              echo "::error::Merged manifest is missing $ACTION intent filter!"
+              exit 1
+            fi
+          done
+          if ! echo "$MANIFEST_XML" | grep -q "android.intent.category.DEFAULT"; then
+            echo "::error::Merged manifest is missing android.intent.category.DEFAULT on share intent filter!"
             exit 1
           fi
-          MANIFEST_XML="$("$APKANALYZER" manifest print "$APK_PATH")"
-          echo "--- Merged AndroidManifest.xml ---"
-          echo "$MANIFEST_XML"
-          echo "----------------------------------"
-          if ! echo "$MANIFEST_XML" | grep -q "android.intent.action.SEND"; then
-            echo "::error::Merged manifest is missing android.intent.action.SEND intent filter!"
+          if ! echo "$MANIFEST_XML" | grep -q '\*/\*'; then
+            echo "::error::Merged manifest is missing */* mimeType on share intent filter!"
             exit 1
           fi
-          if ! echo "$MANIFEST_XML" | grep -q "android.intent.action.SEND_MULTIPLE"; then
-            echo "::error::Merged manifest is missing android.intent.action.SEND_MULTIPLE intent filter!"
-            exit 1
-          fi
-          echo "Confirmed: Merged manifest contains both SEND and SEND_MULTIPLE intent filters."
+          echo "Confirmed: Merged manifest contains both SEND and SEND_MULTIPLE intent filters with DEFAULT category and */* mimeType."
 
       - name: Upload LocalDrop-Android APK artifact
         uses: actions/upload-artifact@v4

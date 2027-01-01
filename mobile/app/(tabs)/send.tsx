@@ -52,9 +52,7 @@ import {
   enumerateNativeSafFolder,
   getInstalledApps,
   getNativeMediaThumbnail,
-  getPendingSharedIntent,
   queryNativeMedia,
-  subscribeToSharedIntents,
 } from '../../src/services/transport';
 import {
   classifyFileCategory,
@@ -281,6 +279,8 @@ export default function SendScreen() {
     selectedApps,
     selectedPeerId,
     addSelectedFiles,
+    sharedIntentPickerPending,
+    consumeSharedIntentPicker,
     toggleSelectedFile,
     addSelectedFolder,
     removeSelectedFolder,
@@ -347,38 +347,14 @@ export default function SendScreen() {
     return Math.floor(inner / GRID_COLS);
   }, [windowWidth]);
 
-  // Preserve Android Share-menu intent handoff
   useEffect(() => {
-    const handleItems = (
-      items: Array<{
-        uriString: string;
-        fileName: string;
-        size: number;
-        mimeType: string;
-      }>
-    ) => {
-      if (!items?.length) return;
-      addSelectedFiles(
-        items.map((item, i) => {
-          const name = sanitizeFileName(item.fileName);
-          return {
-            id: `shared_${Date.now()}_${i}`,
-            name,
-            size: Math.max(0, Math.round(item.size)),
-            mimeType: item.mimeType || 'application/octet-stream',
-            category: classifyFileCategory(name, item.mimeType),
-            uri: item.uriString,
-          };
-        })
-      );
-      setActiveTab('files');
-      setError(null);
-    };
-
-    void getPendingSharedIntent().then(handleItems).catch(() => undefined);
-    const unsubscribe = subscribeToSharedIntents(handleItems);
-    return () => unsubscribe();
-  }, [addSelectedFiles]);
+    if (!sharedIntentPickerPending) return;
+    setActiveTab('files');
+    setError(null);
+    setPickerMode('files');
+    setPickerModalOpen(true);
+    consumeSharedIntentPicker();
+  }, [sharedIntentPickerPending, consumeSharedIntentPicker]);
 
   const loadApps = useCallback(async (force = false) => {
     if (appsLoading || (appsLoaded && !force)) return;

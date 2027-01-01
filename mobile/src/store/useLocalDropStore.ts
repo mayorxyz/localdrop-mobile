@@ -5,6 +5,7 @@ import {
   NativeIncomingStreamRequest,
   NativeInstalledApp,
   NativeSaveLocation,
+  NativeSharedFileItem,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
 } from 'localdrop-native';
@@ -43,6 +44,7 @@ import {
   getNativeAutoReceiveMode,
   getNativeIdentityAndStorage,
   getNativeDiscoveryStatus,
+  getPendingSharedIntent,
   getNativeLocalIps,
   getNativeSaveLocation,
   getNativeTrustedDevices,
@@ -68,6 +70,7 @@ import {
   stopNativeStream,
   stopPeerDiscovery,
   subscribeToNativeEvents,
+  subscribeToSharedIntents,
   updateServerDeviceName,
   uploadFilesForSession,
   uploadTextForSession,
@@ -589,6 +592,8 @@ interface LocalDropStore {
   streamNotice: string | null;
   statusBanner: string | null;
   statusBannerTone: 'info' | 'warning';
+  sharedIntentSeq: number;
+  sharedIntentPickerPending: boolean;
   fileProgressBySession: Record<string, Record<string, number>>;
   fileStatusBySession: Record<string, Record<string, NativeTransferProgressPayload['status']>>;
 
@@ -606,6 +611,7 @@ interface LocalDropStore {
   clearSaveLocationNotice: () => void;
   setFilter: (filter: TimelineFilter) => void;
   setStatusBanner: (msg: string | null, tone?: 'info' | 'warning') => void;
+  consumeSharedIntentPicker: () => void;
   connectByManualIp: (ip: string, port?: number) => Promise<{ ok: boolean; error?: string }>;
   connectByQrIps: (ips: string[], port?: number) => Promise<{ ok: boolean; error?: string }>;
   togglePeerTrusted: (peerId: string) => void;
@@ -690,6 +696,8 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   streamNotice: null,
   statusBanner: null,
   statusBannerTone: 'info',
+  sharedIntentSeq: 0,
+  sharedIntentPickerPending: false,
   fileProgressBySession: {},
   fileStatusBySession: {},
 
@@ -702,6 +710,30 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         set((state) => (state.textMessages.length === 0 ? { textMessages: history } : state));
       }
     });
+
+    const applySharedItems = (items: NativeSharedFileItem[]) => {
+      if (!items || items.length === 0) return;
+      const now = Date.now();
+      const files: FileDescriptor[] = items.map((item, i) => {
+        const name = sanitizeFileName(item.fileName || `shared_${now}_${i}`);
+        const mimeType = item.mimeType || 'application/octet-stream';
+        return {
+          id: `shared_${now}_${i}`,
+          name,
+          size: Math.max(0, Math.round(item.size)),
+          mimeType,
+          category: classifyFileCategory(name, mimeType),
+          uri: item.uriString,
+        };
+      });
+      get().addSelectedFiles(files);
+      set((state) => ({
+        sharedIntentSeq: state.sharedIntentSeq + 1,
+        sharedIntentPickerPending: true,
+      }));
+    };
+    const unsubscribeShared = subscribeToSharedIntents(applySharedItems);
+    void getPendingSharedIntent().then(applySharedItems).catch(() => undefined);
 
     const unsubscribe = subscribeToNativeEvents({
       onServerState: (running, localIp, localIps, port) => {
@@ -1155,6 +1187,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       clearInterval(expiryTimer);
       appStateSub.remove();
       unsubscribe();
+      unsubscribeShared();
     };
   },
 
@@ -1481,6 +1514,8 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       selectedFiles: state.selectedFiles.filter((f) => f.id !== fileId),
     }));
   },
+
+  consumeSharedIntentPicker: () => set({ sharedIntentPickerPending: false }),
 
   clearSelectedFiles: () =>
     set({ selectedFiles: [], selectedFolders: [], selectedApps: [] }),

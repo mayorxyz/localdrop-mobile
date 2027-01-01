@@ -1001,9 +1001,10 @@ class LocalDropNativeModule : Module() {
 
         fun notifySharedIntent(intent: Intent) {
             pendingSharedIntent = intent
+            val listener = sharedIntentListener ?: return
             val parsed = parseSharedIntent(intent)
             if (parsed.isNotEmpty()) {
-                sharedIntentListener?.invoke(parsed)
+                listener.invoke(parsed)
             }
         }
 
@@ -1012,8 +1013,18 @@ class LocalDropNativeModule : Module() {
 
         private fun parseSharedIntent(intent: Intent): List<Map<String, Any?>> {
             val action = intent.action ?: return emptyList()
+            if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+                return emptyList()
+            }
             val list = mutableListOf<Map<String, Any?>>()
             val uris = mutableListOf<Uri>()
+            val seenUris = mutableSetOf<String>()
+
+            fun addUri(uri: Uri?) {
+                if (uri == null) return
+                val key = uri.toString()
+                if (seenUris.add(key)) uris.add(uri)
+            }
 
             if (action == Intent.ACTION_SEND) {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1022,7 +1033,7 @@ class LocalDropNativeModule : Module() {
                     @Suppress("DEPRECATION")
                     (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
                 }
-                if (uri != null) uris.add(uri)
+                addUri(uri)
             } else if (action == Intent.ACTION_SEND_MULTIPLE) {
                 val extraList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -1032,7 +1043,46 @@ class LocalDropNativeModule : Module() {
                 }
                 if (extraList != null) {
                     for (u in extraList) {
-                        if (u != null) uris.add(u)
+                        addUri(u)
+                    }
+                }
+            }
+
+            val clipData = intent.clipData
+            val clipTexts = mutableListOf<String>()
+            if (clipData != null) {
+                for (i in 0 until clipData.itemCount) {
+                    val item = clipData.getItemAt(i)
+                    addUri(item.uri)
+                    item.text?.toString()?.let { if (it.isNotBlank()) clipTexts.add(it) }
+                }
+            }
+
+            val extraText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            val textCandidates = mutableListOf<String>()
+            if (!extraText.isNullOrBlank()) textCandidates.add(extraText)
+            for (t in clipTexts) {
+                if (!textCandidates.contains(t)) textCandidates.add(t)
+            }
+
+            if (uris.isEmpty() && textCandidates.isNotEmpty()) {
+                val ctx = cachedAppContext
+                val text = textCandidates.first()
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                if (ctx != null) {
+                    runCatching {
+                        val dir = java.io.File(ctx.cacheDir, "shared_intents").apply { mkdirs() }
+                        val fileName = "shared_text_${System.currentTimeMillis()}.txt"
+                        val file = java.io.File(dir, fileName)
+                        file.writeBytes(bytes)
+                        list.add(
+                            mapOf(
+                                "uriString" to Uri.fromFile(file).toString(),
+                                "fileName" to LocalDropSecurity.sanitizeFileName(fileName),
+                                "size" to bytes.size.toDouble(),
+                                "mimeType" to "text/plain"
+                            )
+                        )
                     }
                 }
             }
@@ -1040,11 +1090,14 @@ class LocalDropNativeModule : Module() {
             val resolver = cachedAppContext?.contentResolver
 
             for ((idx, uri) in uris.withIndex()) {
-                var fileName = "shared_file_$idx"
+                var fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "shared_file_$idx"
                 var size = 0L
                 var mimeType = intent.type ?: "application/octet-stream"
 
                 if (resolver != null) {
+                    runCatching {
+                        resolver.getType(uri)?.let { if (it.isNotBlank()) mimeType = it }
+                    }
                     runCatching {
                         resolver.query(uri, null, null, null, null)?.use { cursor ->
                             if (cursor.moveToFirst()) {
