@@ -278,6 +278,7 @@ class LocalDropNativeModule : Module() {
 
     private fun ensureStorage(): LocalDropStorage {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+        cachedAppContext = ctx.applicationContext
         return storage ?: LocalDropStorage(ctx).also { storage = it }
     }
 
@@ -303,8 +304,19 @@ class LocalDropNativeModule : Module() {
             "onIncomingStreamRequest",
             "onStreamState",
             "onStreamStopped",
-            "onInstallStatus"
+            "onInstallStatus",
+            "onSharedIntent"
         )
+
+        AsyncFunction("getPendingSharedIntent") {
+            val intent = app.localdrop.mobile.MainActivity.pendingSharedIntent
+            app.localdrop.mobile.MainActivity.pendingSharedIntent = null
+            if (intent != null) {
+                parseSharedIntent(intent)
+            } else {
+                emptyList<Map<String, Any?>>()
+            }
+        }
 
         AsyncFunction("getLocalDeviceId") {
             localDeviceId
@@ -887,6 +899,7 @@ class LocalDropNativeModule : Module() {
             LocalDropStreamService.onStopRequested = null
             LocalDropInstallReceiver.currentActivityProvider = null
             LocalDropInstallReceiver.onInstallEvent = null
+            sharedIntentListener = null
             jsTransferForegroundActive = false
             appContext.reactContext?.let {
                 LocalDropStreamService.stop(it.applicationContext)
@@ -903,5 +916,91 @@ class LocalDropNativeModule : Module() {
             streamStopExecutor.shutdownNow()
             networkRefreshExecutor.shutdownNow()
         }
+    }
+
+    companion object {
+        private var sharedIntentListener: ((List<Map<String, Any?>>) -> Unit)? = null
+
+        fun notifySharedIntent(intent: Intent) {
+            val parsed = parseSharedIntent(intent)
+            if (parsed.isNotEmpty()) {
+                sharedIntentListener?.invoke(parsed)
+            }
+        }
+
+        private fun parseSharedIntent(intent: Intent): List<Map<String, Any?>> {
+            val action = intent.action ?: return emptyList()
+            val list = mutableListOf<Map<String, Any?>>()
+            val uris = mutableListOf<Uri>()
+
+            if (action == Intent.ACTION_SEND) {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
+                }
+                if (uri != null) uris.add(uri)
+            } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+                val extraList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (extraList != null) {
+                    for (u in extraList) {
+                        if (u != null) uris.add(u)
+                    }
+                }
+            }
+
+            val resolver = cachedAppContext?.contentResolver
+
+            for ((idx, uri) in uris.withIndex()) {
+                var fileName = "shared_file_$idx"
+                var size = 0L
+                var mimeType = intent.type ?: "application/octet-stream"
+
+                if (resolver != null) {
+                    runCatching {
+                        resolver.query(uri, null, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                                if (nameIdx >= 0) {
+                                    val n = cursor.getString(nameIdx)
+                                    if (!n.isNullOrBlank()) fileName = n
+                                }
+                                if (sizeIdx >= 0) {
+                                    val s = cursor.getLong(sizeIdx)
+                                    if (s >= 0) size = s
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (size <= 0L && resolver != null) {
+                    runCatching {
+                        resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                            size = afd.declaredLength
+                        }
+                    }
+                }
+
+                list.add(
+                    mapOf(
+                        "uriString" to uri.toString(),
+                        "fileName" to LocalDropSecurity.sanitizeFileName(fileName),
+                        "size" to size.toDouble(),
+                        "mimeType" to mimeType
+                    )
+                )
+            }
+            return list
+        }
+
+        private var cachedAppContext: Context? = null
     }
 }

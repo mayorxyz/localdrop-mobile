@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
@@ -7,6 +7,7 @@ import { DeviceIcon } from '../../src/components/DeviceIcon';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
 import { classifyFileCategory, formatBytes, sanitizeFileName } from '../../src/shared/protocol';
 import { useLocalDropStore } from '../../src/store/useLocalDropStore';
+import { getPendingSharedIntent, subscribeToSharedIntents } from '../../src/services/transport';
 import { fonts, radius, ThemeColors } from '../../src/theme/tokens';
 import { useTheme } from '../../src/theme/useTheme';
 
@@ -25,6 +26,29 @@ export default function SendScreen() {
   } = useLocalDropStore();
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    const handleItems = (items: Array<{ uriString: string; fileName: string; size: number; mimeType: string }>) => {
+      if (!items || items.length === 0) return;
+      const mapped = items.map((item, i) => {
+        const cleanName = sanitizeFileName(item.fileName);
+        return {
+          id: `shared_${Date.now()}_${i}`,
+          name: cleanName,
+          size: item.size,
+          mimeType: item.mimeType,
+          category: classifyFileCategory(cleanName, item.mimeType),
+          uri: item.uriString,
+        };
+      });
+      addSelectedFiles(mapped);
+      setError(null);
+    };
+
+    void getPendingSharedIntent().then(handleItems);
+    const unsubscribe = subscribeToSharedIntents(handleItems);
+    return () => unsubscribe();
+  }, [addSelectedFiles]);
 
   const pickFiles = async () => {
     const result = await DocumentPicker.getDocumentAsync({
