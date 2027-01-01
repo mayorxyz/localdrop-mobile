@@ -426,6 +426,14 @@ export async function respondToIncomingStreamRequest(
   return LocalDropNativeBridge.respondToIncomingStream(requestId, accepted, reason);
 }
 
+export async function openStreamInExternalPlayer(
+  url: string,
+  mime: string,
+  fileName: string
+): Promise<NativeOpenPlayerResult> {
+  return LocalDropNativeBridge.openExternalPlayer(url, mime, fileName);
+}
+
 export async function getPendingSharedIntent(): Promise<NativeSharedFileItem[]> {
   return LocalDropNativeBridge.getPendingSharedIntent();
 }
