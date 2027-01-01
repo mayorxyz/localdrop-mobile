@@ -55,6 +55,7 @@ export interface NativeTransferRequestPayload {
     size: number;
     mimeType: string;
     category: 'video' | 'images' | 'documents' | 'other';
+    kind?: 'file' | 'text' | null;
     folderId?: string | null;
     relativePath?: string | null;
   }>;
@@ -71,6 +72,7 @@ export interface NativeTransferProgressPayload {
   sessionId: string;
   fileId: string;
   fileName: string;
+  kind?: 'file' | 'text' | null;
   direction: 'sent' | 'received';
   status: 'queued' | 'sending' | 'receiving' | 'paused' | 'failed' | 'completed' | 'cancelled';
   transferredBytes: number;
@@ -79,7 +81,9 @@ export interface NativeTransferProgressPayload {
   etaSeconds: number | null;
   errorMessage?: string | null;
   savedPath?: string | null;
+  savedUri?: string | null;
   sha256?: string | null;
+  textContent?: string | null;
 }
 
 export interface NativeAcceptResponse {
@@ -161,6 +165,74 @@ export interface NativeSharedFileItem {
   mimeType: string;
 }
 
+export interface NativeInstalledApp {
+  packageName: string;
+  name: string;
+  versionName: string;
+  versionCode: number;
+  size: number;
+  isSplit: boolean;
+  splitCount: number;
+  apkUri: string;
+  fileName: string;
+  iconUri?: string | null;
+}
+
+export interface NativePreparedAppArchive {
+  packageName: string;
+  fileName: string;
+  uriString: string;
+  size: number;
+  mimeType: string;
+  isSplit: boolean;
+}
+
+export interface NativeInstallResult {
+  started: boolean;
+  permissionRequired: boolean;
+  settingsOpened?: boolean;
+  split?: boolean;
+  message?: string | null;
+}
+
+export interface NativeInstallStatusPayload {
+  status: string;
+  success?: boolean;
+  message?: string | null;
+}
+
+export interface NativeMediaItem {
+  id: string;
+  uriString: string;
+  fileName: string;
+  size: number;
+  mimeType: string;
+  durationMs: number;
+  dateModifiedMs: number;
+  artist?: string | null;
+  album?: string | null;
+}
+
+export interface NativeFolderFileItem {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  uriString: string;
+  folderId: string;
+  relativePath: string;
+}
+
+export interface NativeFolderSelection {
+  folderId: string;
+  folderName: string;
+  treeUri: string;
+  fileCount: number;
+  totalSize: number;
+  truncated: boolean;
+  files: NativeFolderFileItem[];
+}
+
 type LocalDropEvents = {
   onIncomingRequest: (event: NativeTransferRequestPayload) => void;
   onTransferProgress: (event: NativeTransferProgressPayload) => void;
@@ -171,6 +243,7 @@ type LocalDropEvents = {
   onIncomingStreamRequest: (event: NativeIncomingStreamRequest) => void;
   onStreamState: (event: NativeStreamState) => void;
   onStreamStopped: (event: NativeStreamStoppedPayload) => void;
+  onInstallStatus: (event: NativeInstallStatusPayload) => void;
   onSharedIntent: (event: { items: NativeSharedFileItem[] }) => void;
 };
 
@@ -218,8 +291,27 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     fileName: string;
     totalBytes: number;
     startOffset: number;
+    textContent?: string | null;
   }): Promise<NativeUploadResult>;
-  cancelSession(ip: string, port: number, sessionId: string, token: string): Promise<void>;
+  copyToClipboard(text: string): Promise<boolean>;
+  cancelSession(
+    ip: string,
+    port: number,
+    sessionId: string,
+    token: string,
+    fileId: string | null
+  ): Promise<void>;
+  getInstalledApps(): Promise<NativeInstalledApp[]>;
+  prepareAppArchive(packageName: string): Promise<NativePreparedAppArchive>;
+  canRequestPackageInstalls(): Promise<boolean>;
+  installPackage(
+    savedUri: string | null,
+    savedPath: string | null,
+    fileName: string | null
+  ): Promise<NativeInstallResult>;
+  queryMedia(kind: 'images' | 'videos' | 'audio', limit: number, offset: number): Promise<NativeMediaItem[]>;
+  getMediaThumbnail(uriString: string, kind: 'images' | 'videos'): Promise<string | null>;
+  enumerateSafFolder(treeUriString: string): Promise<NativeFolderSelection>;
   startStream(params: {
     ip: string;
     port: number;
@@ -294,10 +386,42 @@ export const LocalDropNativeBridge = {
     fileName: string;
     totalBytes: number;
     startOffset?: number;
+    textContent?: string | null;
   }): Promise<NativeUploadResult> =>
-    LocalDropNative.uploadFile({ ...params, startOffset: params.startOffset ?? 0 }),
-  cancelSession: (ip: string, port: number, sessionId: string, token: string): Promise<void> =>
-    LocalDropNative.cancelSession(ip, port, sessionId, token),
+    LocalDropNative.uploadFile({
+      ...params,
+      startOffset: params.startOffset ?? 0,
+      textContent: params.textContent ?? null,
+    }),
+  copyToClipboard: (text: string): Promise<boolean> => LocalDropNative.copyToClipboard(text),
+  cancelSession: (
+    ip: string,
+    port: number,
+    sessionId: string,
+    token: string,
+    fileId?: string | null
+  ): Promise<void> =>
+    LocalDropNative.cancelSession(ip, port, sessionId, token, fileId ?? null),
+  getInstalledApps: (): Promise<NativeInstalledApp[]> => LocalDropNative.getInstalledApps(),
+  prepareAppArchive: (packageName: string): Promise<NativePreparedAppArchive> =>
+    LocalDropNative.prepareAppArchive(packageName),
+  canRequestPackageInstalls: (): Promise<boolean> =>
+    LocalDropNative.canRequestPackageInstalls(),
+  installPackage: (
+    savedUri?: string | null,
+    savedPath?: string | null,
+    fileName?: string | null
+  ): Promise<NativeInstallResult> =>
+    LocalDropNative.installPackage(savedUri ?? null, savedPath ?? null, fileName ?? null),
+  queryMedia: (
+    kind: 'images' | 'videos' | 'audio',
+    limit = 200,
+    offset = 0
+  ): Promise<NativeMediaItem[]> => LocalDropNative.queryMedia(kind, limit, offset),
+  getMediaThumbnail: (uriString: string, kind: 'images' | 'videos'): Promise<string | null> =>
+    LocalDropNative.getMediaThumbnail(uriString, kind),
+  enumerateSafFolder: (treeUriString: string): Promise<NativeFolderSelection> =>
+    LocalDropNative.enumerateSafFolder(treeUriString),
   startStream: (params: {
     ip: string;
     port: number;
@@ -356,6 +480,10 @@ export const LocalDropNativeBridge = {
   addStreamStoppedListener: (
     listener: (event: NativeStreamStoppedPayload) => void
   ): EventSubscription => LocalDropNative.addListener('onStreamStopped', listener),
+
+  addInstallStatusListener: (
+    listener: (event: NativeInstallStatusPayload) => void
+  ): EventSubscription => LocalDropNative.addListener('onInstallStatus', listener),
 
   addSharedIntentListener: (
     listener: (event: NativeSharedFileItem[]) => void

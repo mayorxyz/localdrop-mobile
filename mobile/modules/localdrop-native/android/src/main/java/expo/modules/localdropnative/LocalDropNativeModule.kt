@@ -2,6 +2,8 @@ package expo.modules.localdropnative
 
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -30,6 +32,7 @@ class LocalDropNativeModule : Module() {
     private var discovery: LocalDropDiscovery? = null
     private var storage: LocalDropStorage? = null
     private var appsHelper: LocalDropApps? = null
+    private var mediaHelper: LocalDropMedia? = null
     private var wifiLock: LocalDropWifiLock? = null
     private var currentHttpPort: Int = LocalDropDiscovery.HTTP_PORT
     private val streamStopExecutor = Executors.newSingleThreadExecutor()
@@ -289,6 +292,11 @@ class LocalDropNativeModule : Module() {
             sendEvent("onInstallStatus", payload)
         }
         return appsHelper ?: LocalDropApps(ctx.applicationContext).also { appsHelper = it }
+    }
+
+    private fun ensureMedia(): LocalDropMedia {
+        val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+        return mediaHelper ?: LocalDropMedia(ctx.applicationContext).also { mediaHelper = it }
     }
 
     override fun definition() = ModuleDefinition {
@@ -625,8 +633,11 @@ class LocalDropNativeModule : Module() {
                 ?: throw IllegalArgumentException("Missing session token")
             val fileId = params["fileId"] as? String
                 ?: throw IllegalArgumentException("Missing file id")
-            val uriString = params["uriString"] as? String
-                ?: throw IllegalArgumentException("Missing file URI")
+            val textContent = params["textContent"] as? String
+            val uriString = (params["uriString"] as? String).orEmpty()
+            if (textContent == null && uriString.isEmpty()) {
+                throw IllegalArgumentException("Missing file URI")
+            }
             val fileName = params["fileName"] as? String
                 ?: throw IllegalArgumentException("Missing file name")
             val totalBytes = (params["totalBytes"] as? Number)?.toLong()
@@ -642,8 +653,21 @@ class LocalDropNativeModule : Module() {
                     uriString = uriString,
                     fileName = fileName,
                     totalBytes = totalBytes,
-                    startOffset = startOffset
+                    startOffset = startOffset,
+                    textContent = textContent
                 )
+            }
+        }
+
+        AsyncFunction("copyToClipboard").Coroutine { text: String ->
+            withContext(Dispatchers.Main) {
+                val ctx = appContext.reactContext ?: return@withContext false
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@withContext false
+                runCatching {
+                    cm.setPrimaryClip(ClipData.newPlainText("LocalDrop", text))
+                    true
+                }.getOrDefault(false)
             }
         }
 
@@ -678,6 +702,24 @@ class LocalDropNativeModule : Module() {
         AsyncFunction("installPackage").Coroutine { savedUri: String?, savedPath: String?, fileName: String? ->
             withContext(Dispatchers.IO) {
                 ensureApps().installPackage(savedUri, savedPath, fileName, appContext.currentActivity)
+            }
+        }
+
+        AsyncFunction("queryMedia").Coroutine { kind: String, limit: Int, offset: Int ->
+            withContext(Dispatchers.IO) {
+                ensureMedia().queryMedia(kind, limit, offset)
+            }
+        }
+
+        AsyncFunction("getMediaThumbnail").Coroutine { uriString: String, kind: String ->
+            withContext(Dispatchers.IO) {
+                ensureMedia().getMediaThumbnail(uriString, kind)
+            }
+        }
+
+        AsyncFunction("enumerateSafFolder").Coroutine { treeUriString: String ->
+            withContext(Dispatchers.IO) {
+                ensureMedia().enumerateSafFolder(treeUriString)
             }
         }
 
@@ -919,6 +961,7 @@ class LocalDropNativeModule : Module() {
             wifiLock = null
             storage = null
             appsHelper = null
+            mediaHelper = null
             streamStopExecutor.shutdownNow()
             networkRefreshExecutor.shutdownNow()
         }

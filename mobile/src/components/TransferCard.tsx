@@ -1,7 +1,13 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { Check, Folder, RotateCcw, X } from 'lucide-react-native';
-import { formatBytes, formatEta, formatSpeed, TransferRecord } from '../shared/protocol';
+import { Check, Download, Folder, RotateCcw, X } from 'lucide-react-native';
+import {
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  isInstallablePackageFileName,
+  TransferRecord,
+} from '../shared/protocol';
 import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
 import { useTheme } from '../theme/useTheme';
 import { SpeedWaveChart } from './SpeedWaveChart';
@@ -10,11 +16,18 @@ interface Props {
   transfer: TransferRecord;
   onCancel: (id: string) => void;
   onRetry: (id: string) => void;
+  onInstall?: (params: {
+    savedUri?: string;
+    savedPath?: string;
+    fileName: string;
+  }) => Promise<{ ok: boolean; message: string; permissionRequired?: boolean }>;
 }
 
-export function TransferCard({ transfer, onCancel, onRetry }: Props) {
+export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const [installNotice, setInstallNotice] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
   const isQueued = transfer.status === 'queued';
   const isPaused = transfer.status === 'paused';
   const isActive = transfer.status === 'sending' || transfer.status === 'receiving';
@@ -62,6 +75,31 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
     : transfer.files.length > 1
     ? `${transfer.files.length} files`
     : null;
+  const singleFile = !folder && transfer.files.length === 1 ? transfer.files[0] : null;
+  const canInstall =
+    Boolean(onInstall) &&
+    transfer.direction === 'received' &&
+    isCompleted &&
+    Boolean(singleFile && isInstallablePackageFileName(singleFile.name)) &&
+    Boolean(transfer.savedUri || transfer.savedPath);
+
+  const handleInstallPress = async () => {
+    if (!onInstall || !singleFile || installing) return;
+    setInstalling(true);
+    setInstallNotice(null);
+    try {
+      const res = await onInstall({
+        savedUri: transfer.savedUri,
+        savedPath: transfer.savedPath,
+        fileName: singleFile.name,
+      });
+      if (!res.ok || res.permissionRequired) {
+        setInstallNotice(res.message);
+      }
+    } finally {
+      setInstalling(false);
+    }
+  };
 
   return (
     <View style={[styles.card, isFailed && styles.cardFailed]}>
@@ -152,8 +190,28 @@ export function TransferCard({ transfer, onCancel, onRetry }: Props) {
         </View>
       )}
 
-      {(isActive || isQueued || isPaused || isFailed || isCancelled) && (
+      {installNotice ? (
+        <View style={styles.pausedBox}>
+          <Text style={styles.pausedText}>{installNotice}</Text>
+        </View>
+      ) : null}
+
+      {(canInstall || isActive || isQueued || isPaused || isFailed || isCancelled) && (
         <View style={styles.actionsRow}>
+          {canInstall && (
+            <Pressable
+              onPress={() => void handleInstallPress()}
+              disabled={installing}
+              accessibilityRole="button"
+              accessibilityLabel={`Install ${rowTitle}`}
+              style={[styles.retryBtn, installing && styles.btnDisabled]}
+            >
+              <Download size={16} color={colors.onInk} strokeWidth={1.5} />
+              <Text style={styles.retryLabel}>
+                {installing ? 'Opening…' : 'Install'}
+              </Text>
+            </Pressable>
+          )}
           {(isFailed || isCancelled) && transfer.direction === 'sent' && (
             <Pressable
               onPress={() => onRetry(transfer.id)}
@@ -247,4 +305,5 @@ const createStyles = (colors: ThemeColors) =>
       gap: 6,
     },
     cancelLabel: { fontFamily: fonts.regular, fontSize: 14, color: colors.ink },
+    btnDisabled: { opacity: 0.7 },
   });

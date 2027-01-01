@@ -130,3 +130,180 @@ export async function requestRequiredAndroidPermissions(): Promise<RequiredPermi
 export async function openAppPermissionSettings(): Promise<void> {
   await Linking.openSettings().catch(() => undefined);
 }
+
+export type MediaPermissionKind = 'images' | 'videos' | 'audio';
+
+export interface MediaPermissionState {
+  granted: boolean;
+  limited: boolean;
+  canAskAgain: boolean;
+  permissionLabel: string;
+  reason: string;
+}
+
+const VISUAL_SELECTED_PERMISSION =
+  'android.permission.READ_MEDIA_VISUAL_USER_SELECTED' as Permission;
+
+function getMediaPermissionSpec(kind: MediaPermissionKind): {
+  key: Permission;
+  label: string;
+  reason: string;
+  supportsPartialVisual: boolean;
+} {
+  const api = getAndroidVersionNumber();
+  if (api >= 33) {
+    if (kind === 'images') {
+      return {
+        key: (PermissionsAndroid.PERMISSIONS.READ_MEDIA_IMAGES ??
+          'android.permission.READ_MEDIA_IMAGES') as Permission,
+        label: 'Photos and images',
+        reason: 'Allows LocalDrop to show thumbnails of your images so you can select and send them.',
+        supportsPartialVisual: api >= 34,
+      };
+    }
+    if (kind === 'videos') {
+      return {
+        key: (PermissionsAndroid.PERMISSIONS.READ_MEDIA_VIDEO ??
+          'android.permission.READ_MEDIA_VIDEO') as Permission,
+        label: 'Videos',
+        reason: 'Allows LocalDrop to show thumbnails of your videos so you can select and send them.',
+        supportsPartialVisual: api >= 34,
+      };
+    }
+    return {
+      key: (PermissionsAndroid.PERMISSIONS.READ_MEDIA_AUDIO ??
+        'android.permission.READ_MEDIA_AUDIO') as Permission,
+      label: 'Audio and music',
+      reason: 'Allows LocalDrop to list audio files on your device so you can select and send them.',
+      supportsPartialVisual: false,
+    };
+  }
+
+  return {
+    key: PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
+    label: 'Media storage',
+    reason:
+      kind === 'images'
+        ? 'Allows LocalDrop to show your images so you can select and send them.'
+        : kind === 'videos'
+        ? 'Allows LocalDrop to show your videos so you can select and send them.'
+        : 'Allows LocalDrop to list your audio files so you can select and send them.',
+    supportsPartialVisual: false,
+  };
+}
+
+export async function checkMediaPermission(
+  kind: MediaPermissionKind
+): Promise<MediaPermissionState> {
+  if (Platform.OS !== 'android') {
+    return {
+      granted: true,
+      limited: false,
+      canAskAgain: true,
+      permissionLabel: 'Media',
+      reason: '',
+    };
+  }
+  const spec = getMediaPermissionSpec(kind);
+  const fullGranted = await PermissionsAndroid.check(spec.key).catch(() => false);
+  if (fullGranted) {
+    return {
+      granted: true,
+      limited: false,
+      canAskAgain: true,
+      permissionLabel: spec.label,
+      reason: spec.reason,
+    };
+  }
+  if (spec.supportsPartialVisual) {
+    const partialGranted = await PermissionsAndroid.check(VISUAL_SELECTED_PERMISSION).catch(
+      () => false
+    );
+    if (partialGranted) {
+      return {
+        granted: true,
+        limited: true,
+        canAskAgain: true,
+        permissionLabel: spec.label,
+        reason: spec.reason,
+      };
+    }
+  }
+  return {
+    granted: false,
+    limited: false,
+    canAskAgain: true,
+    permissionLabel: spec.label,
+    reason: spec.reason,
+  };
+}
+
+export async function requestMediaPermission(
+  kind: MediaPermissionKind
+): Promise<MediaPermissionState> {
+  if (Platform.OS !== 'android') {
+    return {
+      granted: true,
+      limited: false,
+      canAskAgain: true,
+      permissionLabel: 'Media',
+      reason: '',
+    };
+  }
+  const spec = getMediaPermissionSpec(kind);
+  const alreadyFull = await PermissionsAndroid.check(spec.key).catch(() => false);
+  if (alreadyFull) {
+    return {
+      granted: true,
+      limited: false,
+      canAskAgain: true,
+      permissionLabel: spec.label,
+      reason: spec.reason,
+    };
+  }
+
+  const keysToRequest: Permission[] = spec.supportsPartialVisual
+    ? [spec.key, VISUAL_SELECTED_PERMISSION]
+    : [spec.key];
+
+  const results = await PermissionsAndroid.requestMultiple(keysToRequest).catch(
+    () => ({} as Record<string, string>)
+  );
+
+  const mainResult = results[spec.key];
+  if (mainResult === PermissionsAndroid.RESULTS.GRANTED) {
+    return {
+      granted: true,
+      limited: false,
+      canAskAgain: true,
+      permissionLabel: spec.label,
+      reason: spec.reason,
+    };
+  }
+
+  if (spec.supportsPartialVisual) {
+    const partialResult = results[VISUAL_SELECTED_PERMISSION];
+    const partialAlready =
+      partialResult === PermissionsAndroid.RESULTS.GRANTED ||
+      (await PermissionsAndroid.check(VISUAL_SELECTED_PERMISSION).catch(() => false));
+    if (partialAlready) {
+      return {
+        granted: true,
+        limited: true,
+        canAskAgain: true,
+        permissionLabel: spec.label,
+        reason: spec.reason,
+      };
+    }
+  }
+
+  const neverAskAgain = mainResult === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN;
+  return {
+    granted: false,
+    limited: false,
+    canAskAgain: !neverAskAgain,
+    permissionLabel: spec.label,
+    reason: spec.reason,
+  };
+}
+

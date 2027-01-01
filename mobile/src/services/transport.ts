@@ -1,10 +1,16 @@
 import {
   LocalDropNativeBridge,
   NativeDiscoveryStatus,
+  NativeFolderSelection,
   NativeIncomingStreamRequest,
+  NativeInstalledApp,
+  NativeInstallResult,
+  NativeInstallStatusPayload,
+  NativeMediaItem,
   NativeOpenPlayerResult,
   NativePeerInfo,
   NativePeerLostPayload,
+  NativePreparedAppArchive,
   NativeSaveLocation,
   NativeSharedFileItem,
   NativeStartStreamResult,
@@ -43,12 +49,14 @@ export interface TransportListeners {
   onIncomingStreamRequest?: (payload: NativeIncomingStreamRequest) => void;
   onStreamState?: (state: NativeStreamState) => void;
   onStreamStopped?: (payload: NativeStreamStoppedPayload) => void;
+  onInstallStatus?: (payload: NativeInstallStatusPayload) => void;
 }
 
 export function subscribeToNativeEvents(listeners: TransportListeners): () => void {
   const subIncoming = LocalDropNativeBridge.addIncomingRequestListener((raw) => {
     const cleanedFiles = raw.files.map((f) => ({
       ...f,
+      kind: f.kind ?? undefined,
       folderId: f.folderId ?? undefined,
       relativePath: f.relativePath ?? undefined,
     }));
@@ -132,6 +140,10 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
     listeners.onStreamStopped?.(payload);
   });
 
+  const subInstallStatus = LocalDropNativeBridge.addInstallStatusListener((payload) => {
+    listeners.onInstallStatus?.(payload);
+  });
+
   return () => {
     subIncoming.remove();
     subProgress.remove();
@@ -142,6 +154,7 @@ export function subscribeToNativeEvents(listeners: TransportListeners): () => vo
     subIncomingStream.remove();
     subStreamState.remove();
     subStreamStopped.remove();
+    subInstallStatus.remove();
   };
 }
 
@@ -262,6 +275,7 @@ export async function requestTransferToPeer(params: {
       size: f.size,
       mimeType: f.mimeType,
       category: f.category,
+      ...(f.kind ? { kind: f.kind } : {}),
       folderId: f.folderId,
       relativePath: f.relativePath,
     }))
@@ -384,12 +398,85 @@ export async function sendFilesToPeer(params: {
   return accept;
 }
 
+export async function uploadTextForSession(params: {
+  peer: DeviceInfo;
+  sessionId: string;
+  token: string;
+  fileId: string;
+  fileName: string;
+  textContent: string;
+  totalBytes: number;
+}): Promise<NativeUploadResult> {
+  return LocalDropNativeBridge.uploadFile({
+    ip: params.peer.ip,
+    port: params.peer.port,
+    sessionId: params.sessionId,
+    token: params.token,
+    fileId: params.fileId,
+    uriString: '',
+    fileName: params.fileName,
+    totalBytes: params.totalBytes,
+    startOffset: 0,
+    textContent: params.textContent,
+  });
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  return LocalDropNativeBridge.copyToClipboard(text).catch(() => false);
+}
+
 export async function cancelNativeSession(
   peer: DeviceInfo,
   sessionId: string,
-  token = ''
+  token = '',
+  fileId?: string
 ): Promise<void> {
-  await LocalDropNativeBridge.cancelSession(peer.ip, peer.port, sessionId, token);
+  await LocalDropNativeBridge.cancelSession(peer.ip, peer.port, sessionId, token, fileId ?? null);
+}
+
+export async function getInstalledApps(): Promise<NativeInstalledApp[]> {
+  return LocalDropNativeBridge.getInstalledApps();
+}
+
+export async function prepareAppArchive(packageName: string): Promise<NativePreparedAppArchive> {
+  return LocalDropNativeBridge.prepareAppArchive(packageName);
+}
+
+export async function canRequestPackageInstalls(): Promise<boolean> {
+  return LocalDropNativeBridge.canRequestPackageInstalls();
+}
+
+export async function installNativePackage(params: {
+  savedUri?: string | null;
+  savedPath?: string | null;
+  fileName: string;
+}): Promise<NativeInstallResult> {
+  return LocalDropNativeBridge.installPackage(
+    params.savedUri ?? null,
+    params.savedPath ?? null,
+    params.fileName
+  );
+}
+
+export async function queryNativeMedia(
+  kind: 'images' | 'videos' | 'audio',
+  limit = 200,
+  offset = 0
+): Promise<NativeMediaItem[]> {
+  return LocalDropNativeBridge.queryMedia(kind, limit, offset);
+}
+
+export async function getNativeMediaThumbnail(
+  uriString: string,
+  kind: 'images' | 'videos'
+): Promise<string | null> {
+  return LocalDropNativeBridge.getMediaThumbnail(uriString, kind).catch(() => null);
+}
+
+export async function enumerateNativeSafFolder(
+  treeUriString: string
+): Promise<NativeFolderSelection> {
+  return LocalDropNativeBridge.enumerateSafFolder(treeUriString);
 }
 
 export async function startNativeStream(params: {

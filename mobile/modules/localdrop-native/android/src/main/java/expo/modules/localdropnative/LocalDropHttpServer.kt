@@ -10,9 +10,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -34,7 +36,8 @@ data class IncomingFileMeta(
     val mimeType: String,
     val category: String,
     val folderId: String? = null,
-    val relativePath: String? = null
+    val relativePath: String? = null,
+    val kind: String? = null
 )
 
 data class IncomingSession(
@@ -538,6 +541,7 @@ class LocalDropHttpServer(
 
         val parsedFiles = linkedMapOf<String, IncomingFileMeta>()
         var totalSize = 0L
+        var diskBytesNeeded = 0L
         for (i in 0 until filesArr.length()) {
             val f = filesArr.optJSONObject(i) ?: continue
             val fileId = f.optString("fileId", "").trim()
@@ -547,14 +551,32 @@ class LocalDropHttpServer(
                 sendJson(output, 400, "Bad Request", JSONObject().put("error", "Invalid file metadata"), keepAlive = keepAlive)
                 return true
             }
+            val rawKind = f.optString("kind", "").trim().lowercase()
+            val kind = when (rawKind) {
+                "text", "file" -> rawKind
+                else -> null
+            }
+            if (kind == "text" && size > MAX_TEXT_BYTES) {
+                sendJson(
+                    output,
+                    413,
+                    "Payload Too Large",
+                    JSONObject().put("error", "Text message exceeds 64 KB limit"),
+                    keepAlive = keepAlive
+                )
+                return true
+            }
             val safeName = LocalDropSecurity.sanitizeFileName(rawName)
             val mime = f.optString("mimeType", "application/octet-stream").take(128)
             val cat = f.optString("category", inferCategory(safeName, mime)).take(24)
             val folderId = f.optString("folderId", "").trim().takeIf { it.isNotEmpty() && LocalDropSecurity.isValidId(it) }
             val rawRel = f.optString("relativePath", "").trim()
             val safeRel = if (rawRel.isNotEmpty()) LocalDropSecurity.sanitizeRelativePath(rawRel).takeIf { it.isNotEmpty() } else null
-            parsedFiles[fileId] = IncomingFileMeta(fileId, safeName, size, mime, cat, folderId, safeRel)
+            parsedFiles[fileId] = IncomingFileMeta(fileId, safeName, size, mime, cat, folderId, safeRel, kind)
             totalSize += size
+            if (kind != "text") {
+                diskBytesNeeded += size
+            }
         }
 
         val foldersPayload = mutableListOf<Map<String, Any>>()
@@ -577,7 +599,7 @@ class LocalDropHttpServer(
             }
         }
 
-        if (!storage.hasEnoughFreeSpace(totalSize)) {
+        if (diskBytesNeeded > 0L && !storage.hasEnoughFreeSpace(diskBytesNeeded)) {
             sendJson(
                 output,
                 507,
@@ -600,6 +622,7 @@ class LocalDropHttpServer(
                 "size" to it.size,
                 "mimeType" to it.mimeType,
                 "category" to it.category,
+                "kind" to it.kind,
                 "folderId" to it.folderId,
                 "relativePath" to it.relativePath
             )
@@ -711,6 +734,20 @@ class LocalDropHttpServer(
             return true
         }
 
+        if (meta.kind == "text") {
+            sendJson(
+                output,
+                200,
+                "OK",
+                JSONObject()
+                    .put("received", 0L)
+                    .put("completed", false)
+                    .put("size", meta.size),
+                keepAlive = keepAlive
+            )
+            return true
+        }
+
         val partsDir = storage.partsDir()
         val partName = "${session.sessionId}_${fileId}.part"
         val partFile = session.partFiles[fileId] ?: runCatching {
@@ -813,6 +850,20 @@ class LocalDropHttpServer(
                     keepAlive = false
                 )
                 return false
+            }
+
+            if (meta.kind == "text") {
+                return handleTextUpload(
+                    session = session,
+                    meta = meta,
+                    offset = offset,
+                    chunked = chunked,
+                    contentLength = contentLength,
+                    headers = headers,
+                    input = input,
+                    output = output,
+                    keepAlive = keepAlive
+                )
             }
 
             val partsDir = storage.partsDir()
@@ -993,6 +1044,153 @@ class LocalDropHttpServer(
                 session.lastActivityMs = System.currentTimeMillis()
                 onTransferActivityChanged()
             }
+        }
+    }
+
+    private class BoundedByteArrayOutputStream(private val maxBytes: Int) : ByteArrayOutputStream() {
+        override fun write(b: Int) {
+            if (count + 1 > maxBytes) {
+                throw IOException("Text message exceeds 64 KB limit")
+            }
+            super.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (count + len > maxBytes) {
+                throw IOException("Text message exceeds 64 KB limit")
+            }
+            super.write(b, off, len)
+        }
+    }
+
+    private fun handleTextUpload(
+        session: IncomingSession,
+        meta: IncomingFileMeta,
+        offset: Long,
+        chunked: Boolean,
+        contentLength: Long?,
+        headers: Map<String, String>,
+        input: BufferedInputStream,
+        output: BufferedOutputStream,
+        keepAlive: Boolean
+    ): Boolean {
+        if (meta.size > MAX_TEXT_BYTES || (!chunked && contentLength != null && contentLength > MAX_TEXT_BYTES)) {
+            sendJson(
+                output,
+                413,
+                "Payload Too Large",
+                JSONObject().put("error", "Text message exceeds 64 KB limit"),
+                keepAlive = false
+            )
+            return false
+        }
+        if (offset != 0L) {
+            sendJson(
+                output,
+                400,
+                "Bad Request",
+                JSONObject().put("error", "Text messages do not support non-zero offset"),
+                keepAlive = false
+            )
+            return false
+        }
+        if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+            output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            output.flush()
+        }
+
+        val buffer = ByteArray(8192)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val memOut = BoundedByteArrayOutputStream(MAX_TEXT_BYTES.toInt())
+        var writtenBytes = 0L
+        var lastEmitNanos = 0L
+        val startedAtNanos = System.nanoTime()
+
+        session.activeUploads.incrementAndGet()
+        session.disconnectedAtMs = null
+        session.lastActivityMs = System.currentTimeMillis()
+        onTransferActivityChanged()
+
+        return try {
+            val streamOk = BufferedOutputStream(memOut, 8192).use { out ->
+                val result = if (chunked) {
+                    streamChunkedBody(input, buffer, session, meta, digest, 0L, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out)
+                } else {
+                    streamFixedLengthBody(input, contentLength!!, buffer, session, meta, digest, 0L, startedAtNanos, { writtenBytes }, { writtenBytes = it }, { lastEmitNanos }, { lastEmitNanos = it }, out)
+                }
+                out.flush()
+                result
+            }
+
+            if (!streamOk) {
+                runCatching {
+                    sendJson(
+                        output,
+                        400,
+                        "Bad Request",
+                        JSONObject().put("error", "Text upload interrupted"),
+                        keepAlive = false
+                    )
+                }
+                return false
+            }
+
+            val bytes = memOut.toByteArray()
+            if (bytes.size.toLong() != meta.size) {
+                sendJson(
+                    output,
+                    409,
+                    "Conflict",
+                    JSONObject()
+                        .put("error", "Incomplete text message size")
+                        .put("received", bytes.size)
+                        .put("expected", meta.size),
+                    keepAlive = false
+                )
+                return false
+            }
+
+            val sha256Hex = LocalDropSecurity.bytesToHex(digest.digest())
+            val decodedText = String(bytes, Charsets.UTF_8)
+            session.completedFiles[meta.id] = true
+
+            emitProgress(
+                sessionId = session.sessionId,
+                meta = meta,
+                status = "completed",
+                transferred = bytes.size.toLong(),
+                speedBps = 0.0,
+                etaSeconds = 0.0,
+                errorMessage = null,
+                savedPath = null,
+                sha256 = sha256Hex,
+                savedUri = null,
+                textContent = decodedText
+            )
+
+            val body = JSONObject()
+                .put("ok", true)
+                .put("savedName", meta.name)
+                .put("bytesReceived", bytes.size)
+                .put("sha256", sha256Hex)
+            sendJson(output, 200, "OK", body, keepAlive = keepAlive)
+            true
+        } catch (e: IOException) {
+            val tooLarge = e.message?.contains("64 KB") == true
+            runCatching {
+                sendJson(
+                    output,
+                    if (tooLarge) 413 else 400,
+                    if (tooLarge) "Payload Too Large" else "Bad Request",
+                    JSONObject().put("error", e.message ?: "Failed to read text message"),
+                    keepAlive = false
+                )
+            }
+            false
+        } finally {
+            session.activeUploads.decrementAndGet()
+            session.lastActivityMs = System.currentTimeMillis()
+            onTransferActivityChanged()
         }
     }
 
@@ -1517,13 +1715,15 @@ class LocalDropHttpServer(
         errorMessage: String?,
         savedPath: String?,
         sha256: String?,
-        savedUri: String? = null
+        savedUri: String? = null,
+        textContent: String? = null
     ) {
         onProgress(
             mapOf(
                 "sessionId" to sessionId,
                 "fileId" to meta.id,
                 "fileName" to meta.name,
+                "kind" to meta.kind,
                 "direction" to "received",
                 "status" to status,
                 "transferredBytes" to transferred.toDouble(),
@@ -1533,7 +1733,8 @@ class LocalDropHttpServer(
                 "errorMessage" to errorMessage,
                 "savedPath" to savedPath,
                 "savedUri" to savedUri,
-                "sha256" to sha256
+                "sha256" to sha256,
+                "textContent" to textContent
             )
         )
     }
@@ -1631,6 +1832,7 @@ class LocalDropHttpServer(
         private const val MAX_KEEP_ALIVE_REQUESTS = 100
         private const val STREAM_REQUEST_TIMEOUT_MS = 30_000L
         private const val STREAM_CHUNK_BUFFER_BYTES = 256 * 1024
+        const val MAX_TEXT_BYTES = 64L * 1024L
         const val TRANSFER_TOKEN_EXPIRY_MS = 10L * 60L * 1000L
     }
 }

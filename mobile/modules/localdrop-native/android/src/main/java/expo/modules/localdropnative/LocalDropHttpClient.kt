@@ -9,6 +9,7 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -276,6 +277,7 @@ class LocalDropHttpClient(
                 .put("size", (f["size"] as? Number)?.toLong() ?: 0L)
             (f["mimeType"] as? String)?.let { item.put("mimeType", it) }
             (f["category"] as? String)?.let { item.put("category", it) }
+            (f["kind"] as? String)?.let { item.put("kind", it) }
             (f["folderId"] as? String)?.let { item.put("folderId", it) }
             (f["relativePath"] as? String)?.let { item.put("relativePath", it) }
             filesJson.put(item)
@@ -445,12 +447,18 @@ class LocalDropHttpClient(
         uriString: String,
         fileName: String,
         totalBytes: Long,
-        startOffset: Long = 0L
+        startOffset: Long = 0L,
+        textContent: String? = null
     ): Map<String, Any?> {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Invalid peer IP" }
         require(token.isNotEmpty() && LocalDropSecurity.isValidId(fileId)) {
             "Invalid token or file id"
         }
+        val textBytes = textContent?.toByteArray(Charsets.UTF_8)
+        if (textBytes != null && textBytes.size.toLong() > LocalDropHttpServer.MAX_TEXT_BYTES) {
+            throw IllegalArgumentException("Text message exceeds 64 KB limit")
+        }
+        val resolvedTotalBytes = if (textBytes != null) textBytes.size.toLong() else totalBytes
         cancelledSessions.getOrPut(sessionId) { AtomicBoolean(false) }
         cancelledSessions.getOrPut(token) { AtomicBoolean(false) }
         val fileSessionCancel = cancelledFiles.getOrPut(fileCancelKey(sessionId, fileId)) { AtomicBoolean(false) }
@@ -463,11 +471,11 @@ class LocalDropHttpClient(
             )
         }
 
-        val safeOffset = startOffset.coerceIn(0L, maxOf(0L, totalBytes))
+        val safeOffset = startOffset.coerceIn(0L, maxOf(0L, resolvedTotalBytes))
         val safePort = port.coerceIn(1024, 65535)
-        val chunkLength = maxOf(0L, totalBytes - safeOffset)
+        val chunkLength = maxOf(0L, resolvedTotalBytes - safeOffset)
         val bufferSize = LocalDropSecurity.chooseStreamBufferBytes(chunkLength)
-        val uri = Uri.parse(uriString)
+        val uri = if (textBytes == null) Uri.parse(uriString) else null
 
         val encToken = URLEncoder.encode(token, "UTF-8")
         val encFileId = URLEncoder.encode(fileId, "UTF-8")
@@ -497,14 +505,14 @@ class LocalDropHttpClient(
         wifiLock.acquire()
 
         return try {
-            val streamResult = openSeekableStream(uri, safeOffset) { input ->
+            val streamBody: (InputStream) -> String = { input ->
                 BufferedOutputStream(conn.outputStream, bufferSize).use { out ->
                     var remaining = chunkLength
                     while (remaining > 0L) {
                         if (isFileOrSessionCancelled(sessionId, token, fileId)) {
                             conn.disconnect()
-                            emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, totalBytes, 0.0, null, "Cancelled", null)
-                            return@openSeekableStream "cancelled"
+                            emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, resolvedTotalBytes, 0.0, null, "Cancelled", null)
+                            return@use "cancelled"
                         }
                         val toRead = minOf(remaining, buffer.size.toLong()).toInt()
                         val n = input.read(buffer, 0, toRead)
@@ -519,13 +527,23 @@ class LocalDropHttpClient(
                             lastEmitNanos = nowNanos
                             val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
                             val speed = (sentBytes - safeOffset) / elapsedSec
-                            val eta = if (speed > 0 && totalBytes > sentBytes) (totalBytes - sentBytes) / speed else null
-                            emitProgress(sessionId, fileId, fileName, "sending", sentBytes, totalBytes, speed, eta, null, null)
+                            val eta = if (speed > 0 && resolvedTotalBytes > sentBytes) (resolvedTotalBytes - sentBytes) / speed else null
+                            emitProgress(sessionId, fileId, fileName, "sending", sentBytes, resolvedTotalBytes, speed, eta, null, null)
                         }
                     }
                     out.flush()
+                    "sent"
                 }
-                "sent"
+            }
+            val streamResult = if (textBytes != null) {
+                ByteArrayInputStream(textBytes).use { bais ->
+                    if (safeOffset > 0L) {
+                        skipFully(bais, safeOffset)
+                    }
+                    streamBody(bais)
+                }
+            } else {
+                openSeekableStream(uri!!, safeOffset, streamBody)
             }
 
             if (streamResult == "cancelled") {
@@ -544,15 +562,15 @@ class LocalDropHttpClient(
 
             when {
                 code in 200..299 -> {
-                    emitProgress(sessionId, fileId, fileName, "completed", totalBytes, totalBytes, 0.0, 0.0, null, sha256Hex)
+                    emitProgress(sessionId, fileId, fileName, "completed", resolvedTotalBytes, resolvedTotalBytes, 0.0, 0.0, null, sha256Hex)
                     mapOf(
                         "status" to "completed",
-                        "bytesTransferred" to totalBytes.toDouble(),
+                        "bytesTransferred" to resolvedTotalBytes.toDouble(),
                         "reason" to null
                     )
                 }
                 code == 410 || code == 499 || respJson.optBoolean("cancelled", false) -> {
-                    emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, totalBytes, 0.0, null, "Cancelled", null)
+                    emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, resolvedTotalBytes, 0.0, null, "Cancelled", null)
                     mapOf(
                         "status" to "cancelled",
                         "bytesTransferred" to sentBytes.toDouble(),
@@ -561,7 +579,7 @@ class LocalDropHttpClient(
                 }
                 code == 401 || code == 403 || code == 404 || code == 411 -> {
                     val msg = respJson.optString("error", "").ifEmpty { "Transfer expired or rejected (HTTP $code)" }
-                    emitProgress(sessionId, fileId, fileName, "failed", sentBytes, totalBytes, 0.0, null, msg, null)
+                    emitProgress(sessionId, fileId, fileName, "failed", sentBytes, resolvedTotalBytes, 0.0, null, msg, null)
                     mapOf(
                         "status" to "failed",
                         "bytesTransferred" to sentBytes.toDouble(),
@@ -570,8 +588,8 @@ class LocalDropHttpClient(
                 }
                 else -> {
                     val confirmedReceived = respJson.optLong("received", sentBytes)
-                    val safeTransferred = minOf(totalBytes, maxOf(0L, confirmedReceived))
-                    emitProgress(sessionId, fileId, fileName, "paused", safeTransferred, totalBytes, 0.0, null, "Waiting for connection", null)
+                    val safeTransferred = minOf(resolvedTotalBytes, maxOf(0L, confirmedReceived))
+                    emitProgress(sessionId, fileId, fileName, "paused", safeTransferred, resolvedTotalBytes, 0.0, null, "Waiting for connection", null)
                     mapOf(
                         "status" to "paused",
                         "bytesTransferred" to safeTransferred.toDouble(),
@@ -582,14 +600,14 @@ class LocalDropHttpClient(
         } catch (_: Exception) {
             conn.disconnect()
             if (isFileOrSessionCancelled(sessionId, token, fileId)) {
-                emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, totalBytes, 0.0, null, "Cancelled", null)
+                emitProgress(sessionId, fileId, fileName, "cancelled", sentBytes, resolvedTotalBytes, 0.0, null, "Cancelled", null)
                 mapOf(
                     "status" to "cancelled",
                     "bytesTransferred" to sentBytes.toDouble(),
                     "reason" to "Cancelled"
                 )
             } else {
-                emitProgress(sessionId, fileId, fileName, "paused", sentBytes, totalBytes, 0.0, null, "Waiting for connection", null)
+                emitProgress(sessionId, fileId, fileName, "paused", sentBytes, resolvedTotalBytes, 0.0, null, "Waiting for connection", null)
                 mapOf(
                     "status" to "paused",
                     "bytesTransferred" to sentBytes.toDouble(),

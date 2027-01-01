@@ -23,6 +23,8 @@ export const PROGRESS_THROTTLE_HZ = 4;
 export const PROGRESS_MIN_INTERVAL_MS = Math.floor(1000 / PROGRESS_THROTTLE_HZ);
 export const STREAM_REQUEST_TIMEOUT_MS = 30_000;
 export const TRANSFER_TOKEN_EXPIRY_MS = 10 * 60 * 1000;
+export const MAX_TEXT_MESSAGE_BYTES = 64 * 1024;
+export const TEXT_MESSAGE_FILE_NAME = 'message.txt' as const;
 
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -78,12 +80,16 @@ export type DeviceInfo = z.infer<typeof DeviceInfoSchema>;
 export const FileCategorySchema = z.enum(['video', 'images', 'documents', 'other']);
 export type FileCategory = z.infer<typeof FileCategorySchema>;
 
+export const FileKindSchema = z.enum(['file', 'text']);
+export type FileKind = z.infer<typeof FileKindSchema>;
+
 export const FileDescriptorSchema = z.object({
   id: z.string().min(1).max(64),
   name: z.string().trim().min(1).max(255),
   size: z.number().int().nonnegative(),
   mimeType: z.string().min(1).max(128),
   category: FileCategorySchema,
+  kind: FileKindSchema.optional(),
   uri: z.string().optional(),
   folderId: z.string().min(1).max(64).optional(),
   relativePath: z.string().max(512).optional(),
@@ -105,6 +111,7 @@ export const LocalDropRequestFileSchema = z.object({
   size: z.number().int().nonnegative(),
   mimeType: z.string().min(1).max(128).optional(),
   category: FileCategorySchema.optional(),
+  kind: FileKindSchema.optional(),
   folderId: z.string().min(1).max(64).optional(),
   relativePath: z.string().max(512).optional(),
 });
@@ -194,6 +201,47 @@ export function isInstallablePackageFileName(fileName: string): boolean {
   const lower = fileName.trim().toLowerCase();
   return lower.endsWith('.apk') || lower.endsWith('.apks');
 }
+
+export function isTextTransferFile(file: { kind?: string | null }): boolean {
+  return file.kind === 'text';
+}
+
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export const TextMessageItemSchema = z.object({
+  id: z.string().min(1).max(128),
+  direction: z.enum(['sent', 'received']),
+  peerId: z.string().min(1).max(64),
+  peerName: z.string().min(1).max(64),
+  peerIp: z.string().max(64).optional(),
+  text: z.string().max(MAX_TEXT_MESSAGE_BYTES),
+  timestampMs: z.number().int().nonnegative(),
+  timestampLabel: z.string().max(32),
+  status: z.enum(['sending', 'sent', 'received', 'failed']),
+  errorMessage: z.string().max(240).optional(),
+});
+export type TextMessageItem = z.infer<typeof TextMessageItemSchema>;
 
 export interface TransferRowGroup<T extends FileDescriptor = FileDescriptor> {
   kind: 'file' | 'folder';

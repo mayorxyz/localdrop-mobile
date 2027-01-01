@@ -1,25 +1,76 @@
 import React from 'react';
+import { DevicesScreen } from './components/DevicesScreen';
+import { FloatingPillNav } from './components/FloatingPillNav';
+import {
+  DeviceQrModal,
+  IncomingRequestSheet,
+  ManualIpModal,
+  ScanQrModal,
+} from './components/ModalsAndSheets';
+import { SendScreen } from './components/SendScreen';
+import { SettingsScreen } from './components/SettingsScreen';
+import { StreamScreen } from './components/StreamScreen';
+import { TopSCurveHeader } from './components/TopSCurveHeader';
+import { TransfersScreen } from './components/TransfersScreen';
+import { NavTab, useLocalDropStore } from './store/useLocalDropStore';
+
+const TAB_TITLES: Record<NavTab, string> = {
+  transfers: 'LocalDrop',
+  devices: 'Devices',
+  send: 'Send',
+  stream: 'Stream',
+  settings: 'Settings',
+};
 
 export default function App() {
+  const { activeTab, setActiveTab, transfers, textScale, reducedMotion, statusBanner, setStatusBanner } =
+    useLocalDropStore();
+
+  const hasActiveTransfer = transfers.some(
+    (t) => t.status === 'sending' || t.status === 'receiving' || t.status === 'queued'
+  );
+
   return (
-    <div className="min-h-dvh w-full bg-[#E0E0D8] text-[#161616] flex items-center justify-center p-6">
-      <main className="w-full max-w-md rounded-[28px] bg-[#FFFFFF] border border-[#3A3A36]/15 p-7">
-        <p className="text-[12px] text-[#5E5F5A]">LocalDrop</p>
-        <h1 className="mt-1.5 text-[28px] font-light tracking-[-0.02em]">
-          LocalDrop for Android
-        </h1>
-        <p className="mt-3 text-[14px] text-[#5E5F5A] leading-relaxed">
-          The functional app is the native Android build in the{' '}
-          <code className="rounded bg-[#EAEAE3] px-1.5 py-0.5 text-[13px]">mobile/</code>{' '}
-          project. It uses real UDP discovery, a local HTTP transfer server, and Kotlin
-          streaming uploads — no mock devices, files, or simulated transfers.
-        </p>
-        <p className="mt-3 text-[13px] text-[#5E5F5A] leading-relaxed">
-          Push to <code className="rounded bg-[#EAEAE3] px-1.5 py-0.5">main</code> or run the{' '}
-          <strong className="font-medium text-[#161616]">Build LocalDrop Android APK</strong>{' '}
-          workflow to download the installable release APK.
-        </p>
-      </main>
+    <div
+      className="min-h-dvh w-full bg-[#D6D6CD] flex items-start justify-center sm:py-6"
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
+      style={{ fontSize: `${textScale * 100}%` }}
+    >
+      <div className="relative flex flex-col w-full max-w-[430px] min-h-dvh sm:min-h-[820px] sm:h-[820px] sm:rounded-[36px] sm:border sm:border-[#3A3A36]/20 bg-[#E0E0D8] overflow-hidden">
+        <TopSCurveHeader title={TAB_TITLES[activeTab]} />
+
+        {statusBanner ? (
+          <div className="mx-4 mt-3 flex items-center justify-between gap-2 rounded-[16px] bg-[#FFFFFF] border border-[#3A3A36]/15 px-3.5 py-2.5 text-[12px] text-[#161616]">
+            <span>{statusBanner}</span>
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              className="text-[#5E5F5A] hover:text-[#161616] text-[11px] font-medium cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
+        <main className="flex-1 overflow-y-auto no-scrollbar">
+          {activeTab === 'transfers' && <TransfersScreen />}
+          {activeTab === 'devices' && <DevicesScreen />}
+          {activeTab === 'send' && <SendScreen />}
+          {activeTab === 'stream' && <StreamScreen />}
+          {activeTab === 'settings' && <SettingsScreen />}
+        </main>
+
+        <FloatingPillNav
+          activeTab={activeTab}
+          onSelect={setActiveTab}
+          hasActiveTransfer={hasActiveTransfer}
+        />
+
+        <IncomingRequestSheet />
+        <DeviceQrModal />
+        <ScanQrModal />
+        <ManualIpModal />
+      </div>
     </div>
   );
 }

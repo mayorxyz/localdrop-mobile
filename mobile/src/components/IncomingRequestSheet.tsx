@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Check } from 'lucide-react-native';
-import { formatBytes } from '../shared/protocol';
+import { formatBytes, isTextTransferFile } from '../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { fonts, radius, ThemeColors } from '../theme/tokens';
 import { useTheme } from '../theme/useTheme';
@@ -16,6 +16,10 @@ export function IncomingRequestSheet() {
 
   if (!incoming) return null;
 
+  const isTextOnly =
+    incoming.payload.files.length > 0 &&
+    incoming.payload.files.every((file) => isTextTransferFile(file));
+
   return (
     <Modal visible transparent animationType="slide" onRequestClose={() => void declineIncoming()}>
       <View style={styles.backdrop}>
@@ -27,7 +31,9 @@ export function IncomingRequestSheet() {
               <DeviceIcon type={incoming.payload.sender.type} size={22} />
             </View>
             <View style={styles.flex1}>
-              <Text style={styles.kicker}>Incoming transfer</Text>
+              <Text style={styles.kicker}>
+                {isTextOnly ? 'Incoming message' : 'Incoming transfer'}
+              </Text>
               <Text style={styles.title} numberOfLines={1}>
                 {incoming.payload.sender.name}
               </Text>
@@ -40,7 +46,7 @@ export function IncomingRequestSheet() {
             {incoming.payload.files.map((file) => (
               <View key={file.id} style={styles.fileRow}>
                 <Text style={styles.fileName} numberOfLines={1}>
-                  {file.name}
+                  {isTextTransferFile(file) ? 'Text message' : file.name}
                 </Text>
                 <Text style={styles.fileSize}>{formatBytes(file.size).full}</Text>
               </View>

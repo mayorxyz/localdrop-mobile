@@ -34,6 +34,7 @@ export default function TransfersHomeScreen() {
     setFilter,
     cancelTransfer,
     retryTransfer,
+    installReceivedFile,
     clearCompleted,
   } = useLocalDropStore();
 
@@ -184,6 +185,7 @@ export default function TransfersHomeScreen() {
                     transfer={transfer}
                     onCancel={(id) => void cancelTransfer(id)}
                     onRetry={(id) => void retryTransfer(id)}
+                    onInstall={(params) => installReceivedFile(params)}
                   />
                 </View>
               );

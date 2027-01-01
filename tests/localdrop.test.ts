@@ -18,18 +18,23 @@ import {
   DeviceInfoSchema,
   DeviceNameSchema,
   DISCOVERY_PORT,
+  FileDescriptorSchema,
   FolderDescriptorSchema,
   formatBytes,
   formatEta,
   formatSpeed,
   hasEnoughFreeSpace,
   HTTP_PORT,
+  isTextTransferFile,
   LARGE_FILE_THRESHOLD_BYTES,
   LocalDropAnnouncementSchema,
+  LocalDropRequestFileSchema,
   LocalDropRequestSchema,
   ManualIpInputSchema,
   MAX_STREAM_BUFFER_BYTES,
+  MAX_TEXT_MESSAGE_BYTES,
   MIN_STREAM_BUFFER_BYTES,
+  TEXT_MESSAGE_FILE_NAME,
   parseLocalDropQrPayload,
   PEER_TIMEOUT_MS,
   PeerAnnouncementSchema,
@@ -144,6 +149,44 @@ describe('localdrop protocol constants and schemas', () => {
       assert.equal(acc.data.token, 'tok_abc123');
       assert.equal(acc.data.accepted, true);
     }
+  });
+
+  it('validates optional kind:"text" message.txt entries on existing schemas', () => {
+    assert.equal(MAX_TEXT_MESSAGE_BYTES, 64 * 1024);
+    assert.equal(TEXT_MESSAGE_FILE_NAME, 'message.txt');
+
+    const textReqFile = LocalDropRequestFileSchema.safeParse({
+      fileId: 'msg1',
+      name: TEXT_MESSAGE_FILE_NAME,
+      size: 42,
+      kind: 'text',
+    });
+    assert.equal(textReqFile.success, true);
+
+    const textDesc = FileDescriptorSchema.safeParse({
+      id: 'msg1',
+      name: TEXT_MESSAGE_FILE_NAME,
+      size: 42,
+      mimeType: 'text/plain',
+      category: 'documents',
+      kind: 'text',
+    });
+    assert.equal(textDesc.success, true);
+    if (textDesc.success) {
+      assert.equal(isTextTransferFile(textDesc.data), true);
+    }
+
+    assert.equal(isTextTransferFile({}), false);
+    assert.equal(isTextTransferFile({ kind: 'file' }), false);
+    assert.equal(
+      LocalDropRequestFileSchema.safeParse({
+        fileId: 'bad1',
+        name: TEXT_MESSAGE_FILE_NAME,
+        size: 10,
+        kind: 'binary',
+      }).success,
+      false
+    );
   });
 
   it('keeps UI-level schemas, sanitizers, formatters, and streaming helpers intact', () => {

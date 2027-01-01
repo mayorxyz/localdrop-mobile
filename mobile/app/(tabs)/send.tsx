@@ -1,181 +1,1365 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  FlatList,
+  Image,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
-import { ArrowUp, Check, File as FileIcon, Trash2 } from 'lucide-react-native';
+import * as FileSystem from 'expo-file-system';
+import {
+  ArrowUp,
+  Check,
+  Copy,
+  File as FileIcon,
+  Folder,
+  FolderOpen,
+  Image as ImageIcon,
+  MessageSquare,
+  Music,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldAlert,
+  Smartphone,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react-native';
+import { NativeInstalledApp, NativeMediaItem } from 'localdrop-native';
 import { DeviceIcon } from '../../src/components/DeviceIcon';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
-import { classifyFileCategory, formatBytes, sanitizeFileName } from '../../src/shared/protocol';
+import {
+  checkMediaPermission,
+  MediaPermissionKind,
+  MediaPermissionState,
+  openAppPermissionSettings,
+  requestMediaPermission,
+} from '../../src/services/permissions';
+import {
+  copyTextToClipboard,
+  enumerateNativeSafFolder,
+  getInstalledApps,
+  getNativeMediaThumbnail,
+  getPendingSharedIntent,
+  queryNativeMedia,
+  subscribeToSharedIntents,
+} from '../../src/services/transport';
+import {
+  classifyFileCategory,
+  FileDescriptor,
+  formatBytes,
+  groupTransferFilesIntoRows,
+  MAX_TEXT_MESSAGE_BYTES,
+  sanitizeFileName,
+  utf8ByteLength,
+} from '../../src/shared/protocol';
 import { useLocalDropStore } from '../../src/store/useLocalDropStore';
-import { getPendingSharedIntent, subscribeToSharedIntents } from '../../src/services/transport';
-import { fonts, radius, ThemeColors } from '../../src/theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
 import { useTheme } from '../../src/theme/useTheme';
+
+type SendTab = 'apps' | 'images' | 'videos' | 'audio' | 'files' | 'folders' | 'text';
+
+const TABS: Array<{ id: SendTab; label: string }> = [
+  { id: 'apps', label: 'Apps' },
+  { id: 'images', label: 'Images' },
+  { id: 'videos', label: 'Videos' },
+  { id: 'audio', label: 'Audio' },
+  { id: 'files', label: 'Files' },
+  { id: 'folders', label: 'Folders' },
+  { id: 'text', label: 'Text' },
+];
+
+const MEDIA_TABS: MediaPermissionKind[] = ['images', 'videos', 'audio'];
+const GRID_GAP = 6;
+const GRID_PADDING = 16;
+const GRID_COLS = 3;
+
+function formatDuration(durationMs: number): string {
+  if (!durationMs || !Number.isFinite(durationMs) || durationMs <= 0) return '';
+  const totalSec = Math.floor(durationMs / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+interface MediaGridTileProps {
+  item: NativeMediaItem;
+  kind: 'images' | 'videos';
+  size: number;
+  selected: boolean;
+  thumbnailUri?: string;
+  onPress: () => void;
+  colors: ThemeColors;
+  styles: ReturnType<typeof createStyles>;
+}
+
+const MediaGridTile = React.memo(function MediaGridTile({
+  item,
+  kind,
+  size,
+  selected,
+  thumbnailUri,
+  onPress,
+  colors,
+  styles,
+}: MediaGridTileProps) {
+  const durationLabel = kind === 'videos' ? formatDuration(item.durationMs) : '';
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: selected }}
+      accessibilityLabel={item.fileName}
+      style={[
+        styles.gridTile,
+        { width: size, height: size },
+        selected && styles.gridTileSelected,
+      ]}
+    >
+      {thumbnailUri ? (
+        <Image source={{ uri: thumbnailUri }} style={styles.gridImage} resizeMode="cover" />
+      ) : (
+        <View style={styles.gridFallback}>
+          {kind === 'videos' ? (
+            <Video size={22} color={colors.muted} strokeWidth={1.5} />
+          ) : (
+            <ImageIcon size={22} color={colors.muted} strokeWidth={1.5} />
+          )}
+        </View>
+      )}
+      {durationLabel ? (
+        <View style={styles.durationBadge}>
+          <Text style={styles.durationText}>{durationLabel}</Text>
+        </View>
+      ) : null}
+      <View
+        style={[
+          styles.gridCheck,
+          selected ? styles.gridCheckActive : styles.gridCheckIdle,
+        ]}
+      >
+        {selected ? <Check size={13} color={colors.onInk} strokeWidth={2.5} /> : null}
+      </View>
+    </Pressable>
+  );
+});
 
 export default function SendScreen() {
   const router = useRouter();
+  const { width: windowWidth } = useWindowDimensions();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+
   const {
     peers,
+    textMessages,
     selectedFiles,
+    selectedFolders,
+    selectedApps,
     selectedPeerId,
     addSelectedFiles,
+    toggleSelectedFile,
+    addSelectedFolder,
+    removeSelectedFolder,
+    toggleSelectedApp,
     removeSelectedFile,
+    clearSelectedFiles,
     setSelectedPeerId,
     sendSelectedFiles,
+    sendTextMessage,
+    clearTextHistory,
   } = useLocalDropStore();
+
+  const [activeTab, setActiveTab] = useState<SendTab>('images');
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [pickerModalOpen, setPickerModalOpen] = useState(false);
+  const [pickerMode, setPickerMode] = useState<'files' | 'text'>('files');
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [folderNotice, setFolderNotice] = useState<string | null>(null);
+  const [textDraft, setTextDraft] = useState('');
+  const [textSending, setTextSending] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const textListRef = useRef<FlatList>(null);
 
+  // Apps tab state
+  const [apps, setApps] = useState<NativeInstalledApp[]>([]);
+  const [appsLoaded, setAppsLoaded] = useState(false);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appsSearch, setAppsSearch] = useState('');
+
+  // Media tabs state
+  const [mediaPerm, setMediaPerm] = useState<Partial<Record<MediaPermissionKind, MediaPermissionState>>>({});
+  const [mediaItems, setMediaItems] = useState<Record<MediaPermissionKind, NativeMediaItem[]>>({
+    images: [],
+    videos: [],
+    audio: [],
+  });
+  const [mediaLoaded, setMediaLoaded] = useState<Record<MediaPermissionKind, boolean>>({
+    images: false,
+    videos: false,
+    audio: false,
+  });
+  const [mediaLoading, setMediaLoading] = useState<Record<MediaPermissionKind, boolean>>({
+    images: false,
+    videos: false,
+    audio: false,
+  });
+  const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
+  const requestedThumbsRef = useRef<Set<string>>(new Set());
+
+  const onlinePeers = useMemo(() => peers.filter((p) => p.online), [peers]);
+
+  const tileSize = useMemo(() => {
+    const inner = Math.max(240, windowWidth - GRID_PADDING * 2 - GRID_GAP * (GRID_COLS - 1));
+    return Math.floor(inner / GRID_COLS);
+  }, [windowWidth]);
+
+  // Preserve Android Share-menu intent handoff
   useEffect(() => {
-    const handleItems = (items: Array<{ uriString: string; fileName: string; size: number; mimeType: string }>) => {
-      if (!items || items.length === 0) return;
-      const mapped = items.map((item, i) => {
-        const cleanName = sanitizeFileName(item.fileName);
-        return {
-          id: `shared_${Date.now()}_${i}`,
-          name: cleanName,
-          size: item.size,
-          mimeType: item.mimeType,
-          category: classifyFileCategory(cleanName, item.mimeType),
-          uri: item.uriString,
-        };
-      });
-      addSelectedFiles(mapped);
+    const handleItems = (
+      items: Array<{
+        uriString: string;
+        fileName: string;
+        size: number;
+        mimeType: string;
+      }>
+    ) => {
+      if (!items?.length) return;
+      addSelectedFiles(
+        items.map((item, i) => {
+          const name = sanitizeFileName(item.fileName);
+          return {
+            id: `shared_${Date.now()}_${i}`,
+            name,
+            size: Math.max(0, Math.round(item.size)),
+            mimeType: item.mimeType || 'application/octet-stream',
+            category: classifyFileCategory(name, item.mimeType),
+            uri: item.uriString,
+          };
+        })
+      );
+      setActiveTab('files');
       setError(null);
     };
 
-    void getPendingSharedIntent().then(handleItems);
+    void getPendingSharedIntent().then(handleItems).catch(() => undefined);
     const unsubscribe = subscribeToSharedIntents(handleItems);
     return () => unsubscribe();
   }, [addSelectedFiles]);
 
-  const pickFiles = async () => {
-    const result = await DocumentPicker.getDocumentAsync({
-      multiple: true,
-      // Cache copies keep content available for the native Kotlin uploader,
-      // retries, and long transfers even if the picker grant is short-lived.
-      copyToCacheDirectory: true,
-    });
-    if (result.canceled) return;
-    const mapped = result.assets.map((asset, i) => {
-      const cleanName = sanitizeFileName(asset.name);
-      return {
-        id: `file_${Date.now()}_${i}`,
-        name: cleanName,
-        size: asset.size ?? 0,
-        mimeType: asset.mimeType ?? 'application/octet-stream',
-        category: classifyFileCategory(cleanName, asset.mimeType ?? ''),
-        uri: asset.uri,
-      };
-    });
-    addSelectedFiles(mapped);
+  const loadApps = useCallback(async (force = false) => {
+    if (appsLoading || (appsLoaded && !force)) return;
+    setAppsLoading(true);
     setError(null);
-  };
-
-  const handleSend = async () => {
-    if (sending) return;
-    setSending(true);
     try {
-      const res = await sendSelectedFiles();
-      if (!res.ok) {
-        setError(res.error ?? 'Could not send files');
+      const list = await getInstalledApps();
+      setApps(list);
+      setAppsLoaded(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load installed apps.');
+    } finally {
+      setAppsLoading(false);
+    }
+  }, [appsLoaded, appsLoading]);
+
+  const loadMedia = useCallback(
+    async (kind: MediaPermissionKind, shouldRequest: boolean, force = false) => {
+      setError(null);
+      const currentPerm = shouldRequest
+        ? await requestMediaPermission(kind)
+        : await checkMediaPermission(kind);
+
+      setMediaPerm((prev) => ({ ...prev, [kind]: currentPerm }));
+      if (!currentPerm.granted) {
         return;
       }
+      if (mediaLoaded[kind] && !force) return;
+
+      setMediaLoading((prev) => ({ ...prev, [kind]: true }));
+      try {
+        const items = await queryNativeMedia(kind, 240, 0);
+        setMediaItems((prev) => ({ ...prev, [kind]: items }));
+        setMediaLoaded((prev) => ({ ...prev, [kind]: true }));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : `Could not load ${kind}.`);
+      } finally {
+        setMediaLoading((prev) => ({ ...prev, [kind]: false }));
+      }
+    },
+    [mediaLoaded]
+  );
+
+  // Lazy-load active tab content and request only the permission needed for that tab.
+  useEffect(() => {
+    if (activeTab === 'apps' && !appsLoaded) {
+      void loadApps(false);
+      return;
+    }
+    if (MEDIA_TABS.includes(activeTab as MediaPermissionKind)) {
+      const kind = activeTab as MediaPermissionKind;
+      const existingPerm = mediaPerm[kind];
+      if (!existingPerm) {
+        void loadMedia(kind, true, false);
+      } else if (existingPerm.granted && !mediaLoaded[kind]) {
+        void loadMedia(kind, false, false);
+      }
+    }
+  }, [activeTab, appsLoaded, loadApps, loadMedia, mediaLoaded, mediaPerm]);
+
+  // Lazily fetch thumbnails for images/videos in small batches so scrolling stays smooth.
+  useEffect(() => {
+    if (activeTab !== 'images' && activeTab !== 'videos') return;
+    const kind = activeTab;
+    const items = mediaItems[kind];
+    if (items.length === 0) return;
+
+    let cancelled = false;
+    const fetchQueue = items
+      .filter((item) => !requestedThumbsRef.current.has(item.uriString))
+      .slice(0, 60);
+    if (fetchQueue.length === 0) return;
+
+    fetchQueue.forEach((item) => requestedThumbsRef.current.add(item.uriString));
+
+    const runWorkers = async () => {
+      const queue = [...fetchQueue];
+      const worker = async () => {
+        while (queue.length > 0 && !cancelled) {
+          const next = queue.shift();
+          if (!next) continue;
+          const uri = await getNativeMediaThumbnail(next.uriString, kind);
+          if (uri && !cancelled) {
+            setThumbMap((prev) => (prev[next.uriString] ? prev : { ...prev, [next.uriString]: uri }));
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    };
+
+    void runWorkers();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, mediaItems]);
+
+  const filteredApps = useMemo(() => {
+    const q = appsSearch.trim().toLowerCase();
+    if (!q) return apps;
+    return apps.filter(
+      (app) =>
+        app.name.toLowerCase().includes(q) ||
+        app.packageName.toLowerCase().includes(q)
+    );
+  }, [apps, appsSearch]);
+
+  const selectedUriSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of selectedFiles) {
+      if (!f.folderId && f.uri) set.add(f.uri);
+    }
+    return set;
+  }, [selectedFiles]);
+
+  const selectedAppSet = useMemo(
+    () => new Set(selectedApps.map((a) => a.packageName)),
+    [selectedApps]
+  );
+
+  const individualFiles = useMemo(
+    () => selectedFiles.filter((f) => !f.folderId),
+    [selectedFiles]
+  );
+
+  const tabCounts = useMemo<Record<SendTab, number>>(() => {
+    let images = 0;
+    let videos = 0;
+    let audio = 0;
+    let files = 0;
+    for (const f of individualFiles) {
+      const lowerMime = f.mimeType.toLowerCase();
+      if (lowerMime.startsWith('image/')) images++;
+      else if (lowerMime.startsWith('video/')) videos++;
+      else if (lowerMime.startsWith('audio/')) audio++;
+      else files++;
+    }
+    return {
+      apps: selectedApps.length,
+      images,
+      videos,
+      audio,
+      files,
+      folders: selectedFolders.length,
+      text: 0,
+    };
+  }, [individualFiles, selectedApps.length, selectedFolders.length]);
+
+  const selectionSummary = useMemo(() => {
+    const rows = groupTransferFilesIntoRows(selectedFiles, selectedFolders);
+    const count = rows.length + selectedApps.length;
+    const totalBytes =
+      selectedFiles.reduce((sum, f) => sum + f.size, 0) +
+      selectedApps.reduce((sum, a) => sum + Math.max(0, Math.round(a.size)), 0);
+    return { count, totalBytes };
+  }, [selectedFiles, selectedFolders, selectedApps]);
+
+  const handleToggleMediaItem = useCallback(
+    (item: NativeMediaItem) => {
+      const descriptor: FileDescriptor = {
+        id: item.id,
+        name: sanitizeFileName(item.fileName),
+        size: Math.max(0, Math.round(item.size)),
+        mimeType: item.mimeType || 'application/octet-stream',
+        category: classifyFileCategory(item.fileName, item.mimeType),
+        uri: item.uriString,
+      };
+      toggleSelectedFile(descriptor);
       setError(null);
+    },
+    [toggleSelectedFile]
+  );
+
+  const handlePickFiles = async () => {
+    setError(null);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        multiple: true,
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled) return;
+      const mapped: FileDescriptor[] = result.assets.map((asset, i) => {
+        const name = sanitizeFileName(asset.name || `file_${i}`);
+        const mimeType = asset.mimeType || 'application/octet-stream';
+        return {
+          id: `file_${Date.now()}_${i}`,
+          name,
+          size: Math.max(0, Math.round(asset.size ?? 0)),
+          mimeType,
+          category: classifyFileCategory(name, mimeType),
+          uri: asset.uri,
+        };
+      });
+      addSelectedFiles(mapped);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not open file picker.');
+    }
+  };
+
+  const handlePickFolder = async () => {
+    setError(null);
+    setFolderNotice(null);
+    setFolderBusy(true);
+    try {
+      const permission =
+        await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+      if (!permission.granted || !permission.directoryUri) {
+        return;
+      }
+      const folder = await enumerateNativeSafFolder(permission.directoryUri);
+      if (folder.fileCount === 0) {
+        setFolderNotice(`"${folder.folderName}" has no readable files.`);
+        return;
+      }
+      const descriptors: FileDescriptor[] = folder.files.map((item) => {
+        const safeName = sanitizeFileName(item.name);
+        return {
+          id: item.id,
+          name: safeName,
+          size: Math.max(0, Math.round(item.size)),
+          mimeType: item.mimeType || 'application/octet-stream',
+          category: classifyFileCategory(safeName, item.mimeType),
+          uri: item.uriString,
+          folderId: folder.folderId,
+          relativePath: item.relativePath,
+        };
+      });
+      addSelectedFolder(
+        {
+          id: folder.folderId,
+          name: folder.folderName,
+          fileCount: descriptors.length,
+          totalSize: Math.max(0, Math.round(folder.totalSize)),
+        },
+        descriptors
+      );
+      if (folder.truncated) {
+        setFolderNotice(`Added first ${descriptors.length} files from "${folder.folderName}".`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not read the selected folder.');
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const executeSend = async (peerId: string) => {
+    setSelectedPeerId(peerId);
+    setPickerModalOpen(false);
+    setSending(true);
+    setError(null);
+    try {
+      const result = await sendSelectedFiles();
+      if (!result.ok) {
+        setError(result.error || 'Could not start transfer.');
+        return;
+      }
       router.push('/(tabs)');
     } finally {
       setSending(false);
     }
   };
 
-  const totalBytes = selectedFiles.reduce((acc, f) => acc + f.size, 0);
+  const textByteCount = useMemo(() => utf8ByteLength(textDraft.trim()), [textDraft]);
+  const textOverLimit = textByteCount > MAX_TEXT_MESSAGE_BYTES;
+
+  const executeSendText = async (peerId: string) => {
+    const draft = textDraft.trim();
+    if (!draft) return;
+    if (utf8ByteLength(draft) > MAX_TEXT_MESSAGE_BYTES) {
+      setError('Text message must be 64 KB or smaller.');
+      return;
+    }
+    setSelectedPeerId(peerId);
+    setPickerModalOpen(false);
+    setTextSending(true);
+    setError(null);
+    try {
+      const result = await sendTextMessage(draft, peerId);
+      if (!result.ok) {
+        setError(result.error || 'Could not send message.');
+        return;
+      }
+      setTextDraft('');
+      setTimeout(() => {
+        textListRef.current?.scrollToEnd({ animated: true });
+      }, 60);
+    } finally {
+      setTextSending(false);
+    }
+  };
+
+  const handleSendTextPress = () => {
+    if (!textDraft.trim() || textSending) return;
+    if (textOverLimit) {
+      setError('Text message must be 64 KB or smaller.');
+      return;
+    }
+    setError(null);
+    setPickerMode('text');
+    if (onlinePeers.length === 0) {
+      setPickerModalOpen(true);
+      return;
+    }
+    const chosen = onlinePeers.find((p) => p.id === selectedPeerId);
+    if (chosen) {
+      void executeSendText(chosen.id);
+      return;
+    }
+    if (onlinePeers.length === 1) {
+      void executeSendText(onlinePeers[0].id);
+      return;
+    }
+    setPickerModalOpen(true);
+  };
+
+  const handleCopyMessage = async (id: string, value: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      setCopiedId(id);
+      setTimeout(() => {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }, 1800);
+    }
+  };
+
+  const handleSendPress = () => {
+    if (selectionSummary.count === 0 || sending) return;
+    setError(null);
+    setPickerMode('files');
+    if (onlinePeers.length === 0) {
+      setPickerModalOpen(true);
+      return;
+    }
+    const chosen = onlinePeers.find((p) => p.id === selectedPeerId);
+    if (chosen) {
+      void executeSend(chosen.id);
+      return;
+    }
+    if (onlinePeers.length === 1) {
+      void executeSend(onlinePeers[0].id);
+      return;
+    }
+    setPickerModalOpen(true);
+  };
+
+  const renderPermissionCard = (kind: MediaPermissionKind) => {
+    const state = mediaPerm[kind];
+    const title =
+      kind === 'images'
+        ? 'Allow image access'
+        : kind === 'videos'
+        ? 'Allow video access'
+        : 'Allow audio access';
+    const body =
+      state?.reason ||
+      `LocalDrop needs permission to display your ${kind} so you can select and send them.`;
+    const permanentlyDenied = state?.canAskAgain === false;
+
+    return (
+      <View style={styles.permissionCard}>
+        <View style={styles.permissionIcon}>
+          <ShieldAlert size={22} color={colors.ink} strokeWidth={1.5} />
+        </View>
+        <Text style={styles.permissionTitle}>{title}</Text>
+        <Text style={styles.permissionBody}>
+          {permanentlyDenied
+            ? `${body} Permission is disabled in system settings.`
+            : body}
+        </Text>
+        <View style={styles.permissionActions}>
+          {!permanentlyDenied ? (
+            <Pressable
+              onPress={() => void loadMedia(kind, true, true)}
+              style={styles.primaryBtn}
+              accessibilityRole="button"
+            >
+              <Text style={styles.primaryBtnText}>Allow access</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={() => void openAppPermissionSettings()}
+            style={permanentlyDenied ? styles.primaryBtn : styles.secondaryBtn}
+            accessibilityRole="button"
+          >
+            <Settings
+              size={16}
+              color={permanentlyDenied ? colors.onInk : colors.ink}
+              strokeWidth={1.5}
+            />
+            <Text style={permanentlyDenied ? styles.primaryBtnText : styles.secondaryBtnText}>
+              Open Settings
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  };
+
+  const renderAppsTab = () => {
+    if (appsLoading && !appsLoaded) {
+      return (
+        <View style={styles.centerState}>
+          <ActivityIndicator color={colors.ink} />
+          <Text style={styles.stateText}>Loading installed apps…</Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={styles.tabFill}>
+        <View style={styles.searchRow}>
+          <View style={styles.searchBox}>
+            <Search size={16} color={colors.muted} strokeWidth={1.5} />
+            <TextInput
+              value={appsSearch}
+              onChangeText={setAppsSearch}
+              placeholder="Search installed apps"
+              placeholderTextColor={colors.muted}
+              style={styles.searchInput}
+              autoCapitalize="none"
+              autoCorrect={false}
+              clearButtonMode="while-editing"
+            />
+            {appsSearch.length > 0 ? (
+              <Pressable onPress={() => setAppsSearch('')} hitSlop={8}>
+                <X size={16} color={colors.muted} strokeWidth={1.5} />
+              </Pressable>
+            ) : null}
+          </View>
+          <Pressable
+            onPress={() => void loadApps(true)}
+            style={styles.iconSquareBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Refresh installed apps"
+          >
+            <RefreshCw size={17} color={colors.ink} strokeWidth={1.5} />
+          </Pressable>
+        </View>
+
+        <FlatList
+          data={filteredApps}
+          keyExtractor={(item) => item.packageName}
+          contentContainerStyle={styles.listContent}
+          initialNumToRender={16}
+          maxToRenderPerBatch={16}
+          windowSize={7}
+          ListEmptyComponent={
+            <View style={styles.emptyCard}>
+              <Smartphone size={22} color={colors.muted} strokeWidth={1.5} />
+              <Text style={styles.emptyTitle}>
+                {appsSearch.trim() ? 'No matching apps' : 'No launchable apps found'}
+              </Text>
+              <Text style={styles.emptyBody}>
+                {appsSearch.trim()
+                  ? 'Try another app name or package name.'
+                  : 'Tap refresh to scan launchable apps on this phone.'}
+              </Text>
+            </View>
+          }
+          renderItem={({ item }) => {
+            const selected = selectedAppSet.has(item.packageName);
+            return (
+              <Pressable
+                onPress={() => toggleSelectedApp(item)}
+                style={[styles.listRow, selected && styles.listRowSelected]}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: selected }}
+              >
+                <View style={styles.appIconWrap}>
+                  {item.iconUri ? (
+                    <Image
+                      source={{ uri: item.iconUri }}
+                      style={styles.appIcon}
+                      resizeMode="contain"
+                    />
+                  ) : (
+                    <Smartphone size={20} color={colors.muted} strokeWidth={1.5} />
+                  )}
+                </View>
+                <View style={styles.flex1}>
+                  <Text style={styles.rowTitle} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                  <Text style={styles.rowMeta} numberOfLines={1}>
+                    v{item.versionName} · {formatBytes(item.size).full}
+                    {item.isSplit ? ` · ${item.splitCount} splits (.apks)` : ' · .apk'}
+                  </Text>
+                </View>
+                <View style={[styles.checkCircle, selected && styles.checkCircleActive]}>
+                  {selected ? (
+                    <Check size={14} color={colors.onInk} strokeWidth={2.5} />
+                  ) : null}
+                </View>
+              </Pressable>
+            );
+          }}
+        />
+      </View>
+    );
+  };
+
+  const renderMediaGridTab = (kind: 'images' | 'videos') => {
+    const perm = mediaPerm[kind];
+    if (!perm || mediaLoading[kind]) {
+      return (
+        <View style={styles.centerState}>
+          <ActivityIndicator color={colors.ink} />
+          <Text style={styles.stateText}>
+            {perm?.granted ? `Loading ${kind}…` : 'Checking permission…'}
+          </Text>
+        </View>
+      );
+    }
+
+    if (!perm.granted) {
+      return <View style={styles.padded}>{renderPermissionCard(kind)}</View>;
+    }
+
+    const items = mediaItems[kind];
+    return (
+      <View style={styles.tabFill}>
+        {perm.limited ? (
+          <View style={styles.limitedBanner}>
+            <Text style={styles.limitedText} numberOfLines={2}>
+              Showing selected {kind} only.
+            </Text>
+            <Pressable
+              onPress={() => void openAppPermissionSettings()}
+              style={styles.limitedAction}
+            >
+              <Text style={styles.limitedActionText}>Manage</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        <FlatList
+          key={kind}
+          data={items}
+          numColumns={GRID_COLS}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={styles.gridContent}
+          columnWrapperStyle={styles.gridRow}
+          initialNumToRender={18}
+          maxToRenderPerBatch={18}
+          windowSize={7}
+          ListEmptyComponent={
+            <View style={styles.emptyCard}>
+              {kind === 'videos' ? (
+                <Video size={22} color={colors.muted} strokeWidth={1.5} />
+              ) : (
+                <ImageIcon size={22} color={colors.muted} strokeWidth={1.5} />
+              )}
+              <Text style={styles.emptyTitle}>No {kind} found</Text>
+              <Text style={styles.emptyBody}>
+                Pull new {kind} onto this device or refresh to check again.
+              </Text>
+              <Pressable
+                onPress={() => void loadMedia(kind, false, true)}
+                style={styles.secondaryBtn}
+              >
+                <RefreshCw size={15} color={colors.ink} strokeWidth={1.5} />
+                <Text style={styles.secondaryBtnText}>Refresh</Text>
+              </Pressable>
+            </View>
+          }
+          renderItem={({ item }) => (
+            <MediaGridTile
+              item={item}
+              kind={kind}
+              size={tileSize}
+              selected={selectedUriSet.has(item.uriString)}
+              thumbnailUri={thumbMap[item.uriString]}
+              onPress={() => handleToggleMediaItem(item)}
+              colors={colors}
+              styles={styles}
+            />
+          )}
+        />
+      </View>
+    );
+  };
+
+  const renderAudioTab = () => {
+    const perm = mediaPerm.audio;
+    if (!perm || mediaLoading.audio) {
+      return (
+        <View style={styles.centerState}>
+          <ActivityIndicator color={colors.ink} />
+          <Text style={styles.stateText}>
+            {perm?.granted ? 'Loading audio…' : 'Checking permission…'}
+          </Text>
+        </View>
+      );
+    }
+
+    if (!perm.granted) {
+      return <View style={styles.padded}>{renderPermissionCard('audio')}</View>;
+    }
+
+    return (
+      <FlatList
+        data={mediaItems.audio}
+        keyExtractor={(item) => item.id}
+        contentContainerStyle={styles.listContent}
+        initialNumToRender={20}
+        maxToRenderPerBatch={20}
+        windowSize={7}
+        ListEmptyComponent={
+          <View style={styles.emptyCard}>
+            <Music size={22} color={colors.muted} strokeWidth={1.5} />
+            <Text style={styles.emptyTitle}>No audio files found</Text>
+            <Text style={styles.emptyBody}>
+              Music, voice recordings, and podcasts saved on this phone appear here.
+            </Text>
+            <Pressable
+              onPress={() => void loadMedia('audio', false, true)}
+              style={styles.secondaryBtn}
+            >
+              <RefreshCw size={15} color={colors.ink} strokeWidth={1.5} />
+              <Text style={styles.secondaryBtnText}>Refresh</Text>
+            </Pressable>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const selected = selectedUriSet.has(item.uriString);
+          const dur = formatDuration(item.durationMs);
+          const metaParts = [item.artist, dur, formatBytes(item.size).full].filter(Boolean);
+          return (
+            <Pressable
+              onPress={() => handleToggleMediaItem(item)}
+              style={[styles.listRow, selected && styles.listRowSelected]}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: selected }}
+            >
+              <View style={styles.circleIconWrap}>
+                <Music size={18} color={colors.ink} strokeWidth={1.5} />
+              </View>
+              <View style={styles.flex1}>
+                <Text style={styles.rowTitle} numberOfLines={1}>
+                  {item.fileName}
+                </Text>
+                <Text style={styles.rowMeta} numberOfLines={1}>
+                  {metaParts.join(' · ')}
+                </Text>
+              </View>
+              <View style={[styles.checkCircle, selected && styles.checkCircleActive]}>
+                {selected ? (
+                  <Check size={14} color={colors.onInk} strokeWidth={2.5} />
+                ) : null}
+              </View>
+            </Pressable>
+          );
+        }}
+      />
+    );
+  };
+
+  const renderFilesTab = () => (
+    <ScrollView contentContainerStyle={styles.listContent}>
+      <Pressable onPress={() => void handlePickFiles()} style={styles.pickerCard}>
+        <View style={styles.circleIconWrap}>
+          <FileIcon size={20} color={colors.ink} strokeWidth={1.5} />
+        </View>
+        <View style={styles.flex1}>
+          <Text style={styles.pickerTitle}>Choose files</Text>
+          <Text style={styles.pickerBody}>
+            Opens Android system file picker. Each file transfers as its own row.
+          </Text>
+        </View>
+      </Pressable>
+
+      {individualFiles.length > 0 ? (
+        <View style={styles.sectionBlock}>
+          <Text style={styles.sectionLabel}>
+            Selected files ({individualFiles.length})
+          </Text>
+          {individualFiles.map((file) => (
+            <View key={file.id} style={styles.listRow}>
+              <View style={styles.circleIconWrap}>
+                <FileIcon size={17} color={colors.ink} strokeWidth={1.5} />
+              </View>
+              <View style={styles.flex1}>
+                <Text style={styles.rowTitle} numberOfLines={1}>
+                  {file.name}
+                </Text>
+                <Text style={styles.rowMeta} numberOfLines={1}>
+                  {formatBytes(file.size).full}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => removeSelectedFile(file.id)}
+                hitSlop={10}
+                accessibilityLabel={`Remove ${file.name}`}
+              >
+                <Trash2 size={17} color={colors.muted} strokeWidth={1.5} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </ScrollView>
+  );
+
+  const renderFoldersTab = () => (
+    <ScrollView contentContainerStyle={styles.listContent}>
+      <Pressable
+        onPress={() => void handlePickFolder()}
+        disabled={folderBusy}
+        style={styles.pickerCard}
+      >
+        <View style={styles.circleIconWrap}>
+          {folderBusy ? (
+            <ActivityIndicator size="small" color={colors.ink} />
+          ) : (
+            <FolderOpen size={20} color={colors.ink} strokeWidth={1.5} />
+          )}
+        </View>
+        <View style={styles.flex1}>
+          <Text style={styles.pickerTitle}>
+            {folderBusy ? 'Scanning folder…' : 'Choose a folder'}
+          </Text>
+          <Text style={styles.pickerBody}>
+            Opens Android folder picker and keeps each folder grouped as one row.
+          </Text>
+        </View>
+      </Pressable>
+
+      {folderNotice ? (
+        <View style={styles.noticeBox}>
+          <Text style={styles.noticeText}>{folderNotice}</Text>
+        </View>
+      ) : null}
+
+      {selectedFolders.length > 0 ? (
+        <View style={styles.sectionBlock}>
+          <Text style={styles.sectionLabel}>
+            Selected folders ({selectedFolders.length})
+          </Text>
+          {selectedFolders.map((folder) => (
+            <View key={folder.id} style={styles.listRow}>
+              <View style={styles.circleIconWrap}>
+                <Folder size={18} color={colors.ink} strokeWidth={1.5} />
+              </View>
+              <View style={styles.flex1}>
+                <Text style={styles.rowTitle} numberOfLines={1}>
+                  {folder.name}
+                </Text>
+                <Text style={styles.rowMeta} numberOfLines={1}>
+                  {folder.fileCount} {folder.fileCount === 1 ? 'file' : 'files'} ·{' '}
+                  {formatBytes(folder.totalSize).full}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => removeSelectedFolder(folder.id)}
+                hitSlop={10}
+                accessibilityLabel={`Remove ${folder.name}`}
+              >
+                <Trash2 size={17} color={colors.muted} strokeWidth={1.5} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </ScrollView>
+  );
+
+  const renderTextTab = () => (
+    <View style={styles.tabFill}>
+      <View style={styles.textHeader}>
+        <Text style={styles.textHeaderTitle}>
+          Messages{textMessages.length > 0 ? ` (${textMessages.length})` : ''}
+        </Text>
+        {textMessages.length > 0 ? (
+          <Pressable
+            onPress={clearTextHistory}
+            style={styles.clearBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Clear text message history"
+          >
+            <Text style={styles.clearBtnText}>Clear</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      <FlatList
+        ref={textListRef}
+        data={textMessages}
+        keyExtractor={(item) => item.id}
+        contentContainerStyle={styles.chatContent}
+        onContentSizeChange={() => {
+          if (textMessages.length > 0) {
+            textListRef.current?.scrollToEnd({ animated: false });
+          }
+        }}
+        ListEmptyComponent={
+          <View style={styles.emptyCard}>
+            <MessageSquare size={22} color={colors.muted} strokeWidth={1.5} />
+            <Text style={styles.emptyTitle}>No messages yet</Text>
+            <Text style={styles.emptyBody}>
+              Type or paste plain text below (up to 64 KB) to send it to a nearby device. Messages stay here instead of saving to Downloads.
+            </Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const isSent = item.direction === 'sent';
+          const isCopied = copiedId === item.id;
+          return (
+            <View
+              style={[
+                styles.chatRow,
+                isSent ? styles.chatRowSent : styles.chatRowReceived,
+              ]}
+            >
+              <View
+                style={[
+                  styles.chatBubble,
+                  isSent ? styles.chatBubbleSent : styles.chatBubbleReceived,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.chatSender,
+                    isSent ? styles.chatSenderSent : styles.chatSenderReceived,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {isSent ? `To ${item.peerName}` : item.peerName}
+                  {isSent && item.status === 'sending' ? ' · Sending…' : ''}
+                  {isSent && item.status === 'failed' ? ' · Failed' : ''}
+                </Text>
+                <Text
+                  selectable
+                  style={[
+                    styles.chatText,
+                    isSent ? styles.chatTextSent : styles.chatTextReceived,
+                  ]}
+                >
+                  {item.text}
+                </Text>
+                {item.errorMessage ? (
+                  <Text
+                    style={[
+                      styles.chatError,
+                      isSent && styles.chatErrorSent,
+                    ]}
+                  >
+                    {item.errorMessage}
+                  </Text>
+                ) : null}
+                <View style={styles.chatFooter}>
+                  <Text
+                    style={[
+                      styles.chatTime,
+                      isSent ? styles.chatTimeSent : styles.chatTimeReceived,
+                    ]}
+                  >
+                    {item.timestampLabel}
+                  </Text>
+                  <Pressable
+                    onPress={() => void handleCopyMessage(item.id, item.text)}
+                    hitSlop={8}
+                    style={[
+                      styles.copyBtn,
+                      isSent ? styles.copyBtnSent : styles.copyBtnReceived,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Copy message text"
+                  >
+                    {isCopied ? (
+                      <Check
+                        size={12}
+                        color={isSent ? colors.onInk : colors.ink}
+                        strokeWidth={2}
+                      />
+                    ) : (
+                      <Copy
+                        size={12}
+                        color={isSent ? colors.onInk : colors.ink}
+                        strokeWidth={1.75}
+                      />
+                    )}
+                    <Text
+                      style={[
+                        styles.copyBtnText,
+                        isSent ? styles.copyBtnTextSent : styles.copyBtnTextReceived,
+                      ]}
+                    >
+                      {isCopied ? 'Copied' : 'Copy'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          );
+        }}
+      />
+
+      <View style={styles.composerWrap}>
+        <View style={styles.composerBox}>
+          <TextInput
+            value={textDraft}
+            onChangeText={setTextDraft}
+            placeholder="Type or paste text to send"
+            placeholderTextColor={colors.muted}
+            style={styles.composerInput}
+            multiline
+            textAlignVertical="top"
+          />
+          {textByteCount > 0 ? (
+            <Text
+              style={[
+                styles.byteCounter,
+                textOverLimit && styles.byteCounterError,
+              ]}
+            >
+              {formatBytes(textByteCount).full} / 64 KB
+            </Text>
+          ) : null}
+        </View>
+        <Pressable
+          onPress={handleSendTextPress}
+          disabled={!textDraft.trim() || textSending || textOverLimit}
+          style={[
+            styles.sendBtn,
+            (!textDraft.trim() || textSending || textOverLimit) && styles.sendBtnDisabled,
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel="Send text message"
+        >
+          {textSending ? (
+            <ActivityIndicator size="small" color={colors.onInk} />
+          ) : (
+            <ArrowUp size={17} color={colors.onInk} strokeWidth={1.75} />
+          )}
+          <Text style={styles.sendBtnText}>{textSending ? 'Sending…' : 'Send'}</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
 
   return (
     <View style={styles.root}>
       <TopSCurveHeader title="Send" />
 
-      <ScrollView contentContainerStyle={styles.scroll}>
-        <Pressable onPress={() => void pickFiles()} style={styles.pickBtn}>
-          <FileIcon size={18} color={colors.ink} strokeWidth={1.5} />
-          <Text style={styles.pickText}>Pick files from device</Text>
-        </Pressable>
+      {/* Horizontal 7-tab bar */}
+      <View style={styles.tabBarWrap}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.tabBarContent}
+        >
+          {TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            const count = tabCounts[tab.id];
+            return (
+              <Pressable
+                key={tab.id}
+                onPress={() => setActiveTab(tab.id)}
+                style={[styles.tabBtn, active && styles.tabBtnActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+              >
+                <Text style={[styles.tabText, active && styles.tabTextActive]}>
+                  {tab.label}
+                </Text>
+                {count > 0 ? (
+                  <View style={[styles.tabBadge, active && styles.tabBadgeActive]}>
+                    <Text style={[styles.tabBadgeText, active && styles.tabBadgeTextActive]}>
+                      {count}
+                    </Text>
+                  </View>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
 
-        {selectedFiles.length > 0 && (
-          <View style={styles.queueCard}>
-            <Text style={styles.queueTitle}>
-              {selectedFiles.length} {selectedFiles.length === 1 ? 'file' : 'files'} ·{' '}
-              {formatBytes(totalBytes).full}
+      {error ? (
+        <View style={styles.errorBanner}>
+          <Text style={styles.errorText} numberOfLines={2}>
+            {error}
+          </Text>
+          <Pressable onPress={() => setError(null)} hitSlop={8}>
+            <X size={15} color={colors.error} strokeWidth={1.75} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Active tab panel */}
+      <View style={styles.body}>
+        {activeTab === 'apps' && renderAppsTab()}
+        {activeTab === 'images' && renderMediaGridTab('images')}
+        {activeTab === 'videos' && renderMediaGridTab('videos')}
+        {activeTab === 'audio' && renderAudioTab()}
+        {activeTab === 'files' && renderFilesTab()}
+        {activeTab === 'folders' && renderFoldersTab()}
+        {activeTab === 'text' && renderTextTab()}
+      </View>
+
+      {/* Sticky multi-select bottom bar */}
+      {activeTab !== 'text' && selectionSummary.count > 0 ? (
+        <View style={styles.bottomBar}>
+          <View style={styles.bottomMeta}>
+            <Text style={styles.bottomCount}>
+              {selectionSummary.count} selected
             </Text>
-            {selectedFiles.map((file) => (
-              <View key={file.id} style={styles.fileRow}>
-                <View style={styles.flex1}>
-                  <Text style={styles.fileName} numberOfLines={1}>
-                    {file.name}
-                  </Text>
-                  <Text style={styles.fileSize}>{formatBytes(file.size).full}</Text>
-                </View>
+            <Text style={styles.bottomSize}>
+              {formatBytes(selectionSummary.totalBytes).full}
+            </Text>
+          </View>
+          <Pressable
+            onPress={clearSelectedFiles}
+            style={styles.clearBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Clear selection"
+          >
+            <Text style={styles.clearBtnText}>Clear</Text>
+          </Pressable>
+          <Pressable
+            onPress={handleSendPress}
+            disabled={sending}
+            style={[styles.sendBtn, sending && styles.sendBtnDisabled]}
+            accessibilityRole="button"
+            accessibilityLabel="Send selected items"
+          >
+            {sending ? (
+              <ActivityIndicator size="small" color={colors.onInk} />
+            ) : (
+              <ArrowUp size={17} color={colors.onInk} strokeWidth={1.75} />
+            )}
+            <Text style={styles.sendBtnText}>{sending ? 'Preparing…' : 'Send'}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Recipient picker modal */}
+      <Modal
+        visible={pickerModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPickerModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {onlinePeers.length === 0 ? 'No devices found' : 'Choose a device'}
+              </Text>
+              <Pressable onPress={() => setPickerModalOpen(false)} hitSlop={8}>
+                <X size={20} color={colors.ink} strokeWidth={1.5} />
+              </Pressable>
+            </View>
+
+            {onlinePeers.length === 0 ? (
+              <View style={styles.modalEmpty}>
+                <Text style={styles.modalBody}>
+                  Make sure LocalDrop is open on another device on the same Wi-Fi network, or connect by IP on the Devices tab.
+                </Text>
                 <Pressable
-                  onPress={() => removeSelectedFile(file.id)}
-                  style={styles.removeBtn}
-                  accessibilityLabel={`Remove ${file.name}`}
+                  onPress={() => {
+                    setPickerModalOpen(false);
+                    router.push('/(tabs)/devices');
+                  }}
+                  style={styles.primaryBtn}
                 >
-                  <Trash2 size={16} color={colors.muted} strokeWidth={1.5} />
+                  <Text style={styles.primaryBtnText}>Open Devices</Text>
                 </Pressable>
               </View>
-            ))}
+            ) : (
+              <ScrollView style={styles.modalList}>
+                {onlinePeers.map((peer) => (
+                  <Pressable
+                    key={peer.id}
+                    onPress={() =>
+                      void (pickerMode === 'text'
+                        ? executeSendText(peer.id)
+                        : executeSend(peer.id))
+                    }
+                    style={styles.peerOption}
+                  >
+                    <View style={styles.circleIconWrap}>
+                      <DeviceIcon type={peer.type} size={18} color={colors.ink} />
+                    </View>
+                    <View style={styles.flex1}>
+                      <Text style={styles.rowTitle} numberOfLines={1}>
+                        {peer.name}
+                      </Text>
+                      <Text style={styles.rowMeta} numberOfLines={1}>
+                        {peer.ip}:{peer.port}
+                      </Text>
+                    </View>
+                    <ArrowUp size={16} color={colors.muted} strokeWidth={1.5} />
+                  </Pressable>
+                ))}
+              </ScrollView>
+            )}
           </View>
-        )}
-
-        <Text style={styles.sectionTitle}>Choose recipient</Text>
-        {peers.length === 0 ? (
-          <Pressable
-            onPress={() => router.push('/(tabs)/devices')}
-            style={styles.noPeersCard}
-          >
-            <Text style={styles.noPeersText}>No devices found yet. Tap to discover nearby phones or connect by QR / IP.</Text>
-          </Pressable>
-        ) : (
-          <View style={styles.peersList}>
-            {peers.map((peer) => {
-              const active = selectedPeerId === peer.id;
-              return (
-                <Pressable
-                  key={peer.id}
-                  onPress={() => setSelectedPeerId(peer.id)}
-                  style={[styles.peerRow, active && styles.peerRowActive]}
-                >
-                  <DeviceIcon type={peer.type} size={20} />
-                  <View style={styles.flex1}>
-                    <Text style={styles.peerName}>{peer.name}</Text>
-                    <Text style={styles.peerIp}>{peer.ip}</Text>
-                  </View>
-                  <View style={[styles.radio, active && styles.radioActive]}>
-                    {active && <Check size={14} color={colors.onInk} strokeWidth={2} />}
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
-        )}
-
-        {error ? <Text style={styles.errorText}>{error}</Text> : null}
-
-        <Pressable
-          onPress={() => void handleSend()}
-          disabled={sending}
-          style={[styles.sendBtn, sending && styles.sendBtnDisabled]}
-        >
-          <ArrowUp size={20} color={colors.onAccent} strokeWidth={1.75} />
-          <Text style={styles.sendText}>
-            {sending
-              ? 'Waiting for recipient…'
-              : selectedFiles.length > 0
-              ? `Send ${selectedFiles.length} (${formatBytes(totalBytes).full})`
-              : 'Send files'}
-          </Text>
-        </Pressable>
-      </ScrollView>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -183,72 +1367,592 @@ export default function SendScreen() {
 const createStyles = (colors: ThemeColors) =>
   StyleSheet.create({
     root: { flex: 1, backgroundColor: colors.bg },
-    scroll: { padding: 16, gap: 14, paddingBottom: 28 },
-    pickBtn: {
-      minHeight: 56,
-      borderRadius: radius.card,
-      backgroundColor: colors.white,
+    flex1: { flex: 1 },
+    body: { flex: 1 },
+    tabFill: { flex: 1 },
+    padded: { padding: 16 },
+    tabBarWrap: {
+      borderBottomWidth: 1,
+      borderBottomColor: colors.border,
+      backgroundColor: colors.bg,
+    },
+    tabBarContent: {
+      paddingHorizontal: 16,
+      paddingVertical: 10,
+      gap: 8,
+    },
+    tabBtn: {
+      minHeight: 38,
+      paddingHorizontal: 14,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
       borderWidth: 1,
       borderColor: colors.border,
       flexDirection: 'row',
       alignItems: 'center',
+      gap: 6,
+    },
+    tabBtnActive: {
+      backgroundColor: colors.ink,
+      borderColor: colors.ink,
+    },
+    tabText: { fontFamily: fonts.medium, fontSize: 13, color: colors.muted },
+    tabTextActive: { color: colors.onInk },
+    tabBadge: {
+      minWidth: 18,
+      height: 18,
+      paddingHorizontal: 5,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      alignItems: 'center',
       justifyContent: 'center',
+    },
+    tabBadgeActive: {
+      backgroundColor: colors.onInk,
+    },
+    tabBadgeText: {
+      fontFamily: fonts.medium,
+      fontSize: 11,
+      color: colors.onInk,
+      fontVariant: ['tabular-nums'],
+    },
+    tabBadgeTextActive: {
+      color: colors.ink,
+    },
+    errorBanner: {
+      marginHorizontal: 16,
+      marginTop: 10,
+      borderRadius: radius.inner,
+      backgroundColor: colors.errorBg,
+      borderWidth: 1,
+      borderColor: colors.errorBorder,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
       gap: 8,
     },
-    pickText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
-    queueCard: {
+    errorText: { flex: 1, fontFamily: fonts.regular, fontSize: 12, color: colors.error },
+    noticeBox: {
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 12,
+    },
+    noticeText: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+    centerState: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 10,
+      padding: 24,
+    },
+    stateText: { fontFamily: fonts.regular, fontSize: 13, color: colors.muted },
+    searchRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingHorizontal: 16,
+      paddingTop: 12,
+      paddingBottom: 6,
+    },
+    searchBox: {
+      flex: 1,
+      minHeight: 44,
+      borderRadius: radius.inner,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingHorizontal: 12,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    searchInput: {
+      flex: 1,
+      fontFamily: fonts.regular,
+      fontSize: 14,
+      color: colors.ink,
+      paddingVertical: 8,
+    },
+    iconSquareBtn: {
+      width: 44,
+      height: 44,
+      borderRadius: radius.inner,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    listContent: {
+      padding: 16,
+      gap: 10,
+      paddingBottom: 24,
+    },
+    listRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 12,
+      minHeight: 64,
+    },
+    listRowSelected: {
+      borderColor: colors.ink,
+      backgroundColor: colors.surface,
+    },
+    appIconWrap: {
+      width: 42,
+      height: 42,
+      borderRadius: 10,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+      overflow: 'hidden',
+    },
+    appIcon: { width: 42, height: 42 },
+    circleIconWrap: {
+      width: 40,
+      height: 40,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    rowTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+    rowMeta: {
+      fontFamily: fonts.regular,
+      fontSize: 12,
+      color: colors.muted,
+      marginTop: 2,
+      fontVariant: ['tabular-nums'],
+    },
+    checkCircle: {
+      width: 24,
+      height: 24,
+      borderRadius: radius.pill,
+      borderWidth: 1.5,
+      borderColor: colors.borderStrong,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    checkCircleActive: {
+      backgroundColor: colors.ink,
+      borderColor: colors.ink,
+    },
+    limitedBanner: {
+      marginHorizontal: 16,
+      marginTop: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+    },
+    limitedText: { flex: 1, fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
+    limitedAction: {
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderRadius: radius.pill,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+    },
+    limitedActionText: { fontFamily: fonts.medium, fontSize: 12, color: colors.ink },
+    gridContent: {
+      padding: GRID_PADDING,
+      gap: GRID_GAP,
+      paddingBottom: 24,
+    },
+    gridRow: {
+      gap: GRID_GAP,
+    },
+    gridTile: {
+      borderRadius: 10,
+      backgroundColor: colors.surface,
+      overflow: 'hidden',
+      borderWidth: 2,
+      borderColor: 'transparent',
+    },
+    gridTileSelected: {
+      borderColor: colors.ink,
+    },
+    gridImage: {
+      width: '100%',
+      height: '100%',
+    },
+    gridFallback: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    durationBadge: {
+      position: 'absolute',
+      left: 5,
+      bottom: 5,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 6,
+      backgroundColor: 'rgba(17, 17, 17, 0.72)',
+    },
+    durationText: {
+      fontFamily: fonts.medium,
+      fontSize: 10,
+      color: '#FFFFFF',
+      fontVariant: ['tabular-nums'],
+    },
+    gridCheck: {
+      position: 'absolute',
+      top: 6,
+      right: 6,
+      width: 22,
+      height: 22,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    gridCheckIdle: {
+      backgroundColor: 'rgba(255, 255, 255, 0.75)',
+      borderWidth: 1,
+      borderColor: 'rgba(17, 17, 17, 0.25)',
+    },
+    gridCheckActive: {
+      backgroundColor: colors.ink,
+    },
+    pickerCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+      padding: 16,
+    },
+    pickerTitle: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+    pickerBody: {
+      fontFamily: fonts.regular,
+      fontSize: 12,
+      color: colors.muted,
+      marginTop: 2,
+      lineHeight: 17,
+    },
+    sectionBlock: { gap: 8, marginTop: 6 },
+    sectionLabel: { fontFamily: fonts.medium, fontSize: 12, color: colors.muted },
+    permissionCard: {
+      borderRadius: radius.card,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 20,
+      alignItems: 'center',
+      gap: 10,
+    },
+    permissionIcon: {
+      width: 48,
+      height: 48,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    permissionTitle: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink },
+    permissionBody: {
+      fontFamily: fonts.regular,
+      fontSize: 13,
+      color: colors.muted,
+      textAlign: 'center',
+      lineHeight: 19,
+    },
+    permissionActions: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      justifyContent: 'center',
+      gap: 10,
+      marginTop: 6,
+    },
+    emptyCard: {
       borderRadius: radius.card,
       backgroundColor: colors.surface,
-      padding: 14,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 24,
+      alignItems: 'center',
       gap: 8,
     },
-    queueTitle: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
-    fileRow: {
+    emptyTitle: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
+    emptyBody: {
+      fontFamily: fonts.regular,
+      fontSize: 13,
+      color: colors.muted,
+      textAlign: 'center',
+      lineHeight: 18,
+    },
+    primaryBtn: {
+      minHeight: TOUCH_TARGET_MIN,
+      paddingHorizontal: 18,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
       flexDirection: 'row',
       alignItems: 'center',
-      backgroundColor: colors.white,
-      borderRadius: radius.inner,
-      paddingLeft: 14,
-      paddingRight: 4,
-      paddingVertical: 6,
+      justifyContent: 'center',
+      gap: 6,
     },
-    flex1: { flex: 1 },
-    fileName: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
-    fileSize: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, fontVariant: ['tabular-nums'] },
-    removeBtn: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
-    sectionTitle: { fontFamily: fonts.medium, fontSize: 16, color: colors.ink, marginTop: 4 },
-    noPeersCard: { borderRadius: radius.card, backgroundColor: colors.surface, padding: 18 },
-    noPeersText: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center' },
-    peersList: { gap: 8 },
-    peerRow: {
-      minHeight: 64,
+    primaryBtnText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    secondaryBtn: {
+      minHeight: TOUCH_TARGET_MIN,
+      paddingHorizontal: 16,
+      borderRadius: radius.pill,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+    },
+    secondaryBtnText: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+    bottomBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      paddingHorizontal: 16,
+      paddingVertical: 12,
+      backgroundColor: colors.white,
+      borderTopWidth: 1,
+      borderTopColor: colors.border,
+    },
+    bottomMeta: { flex: 1 },
+    bottomCount: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink },
+    bottomSize: {
+      fontFamily: fonts.regular,
+      fontSize: 12,
+      color: colors.muted,
+      marginTop: 1,
+      fontVariant: ['tabular-nums'],
+    },
+    clearBtn: {
+      minHeight: 40,
+      paddingHorizontal: 12,
+      borderRadius: radius.pill,
+      backgroundColor: colors.surface,
+      justifyContent: 'center',
+    },
+    clearBtnText: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+    sendBtn: {
+      minHeight: TOUCH_TARGET_MIN,
+      paddingHorizontal: 18,
+      borderRadius: radius.pill,
+      backgroundColor: colors.ink,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    sendBtnDisabled: { opacity: 0.7 },
+    sendBtnText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
+    modalBackdrop: {
+      flex: 1,
+      backgroundColor: 'rgba(17, 17, 17, 0.4)',
+      justifyContent: 'flex-end',
+      padding: 16,
+    },
+    modalCard: {
       borderRadius: radius.card,
       backgroundColor: colors.white,
       borderWidth: 1,
       borderColor: colors.border,
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: 14,
+      padding: 16,
+      maxHeight: '65%',
       gap: 12,
     },
-    peerRowActive: { borderColor: colors.ink },
-    peerName: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
-    peerIp: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
-    radio: { width: 24, height: 24, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.borderStrong, alignItems: 'center', justifyContent: 'center' },
-    radioActive: { backgroundColor: colors.ink, borderColor: colors.ink },
-    errorText: { fontFamily: fonts.medium, fontSize: 13, color: colors.error },
-    sendBtn: {
-      marginTop: 4,
-      minHeight: 54,
-      borderRadius: radius.pill,
-      backgroundColor: colors.accent,
-      borderWidth: 1,
-      borderColor: colors.line,
+    modalHeader: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
-      gap: 8,
+      justifyContent: 'space-between',
     },
-    sendBtnDisabled: { opacity: 0.65 },
-    sendText: { fontFamily: fonts.medium, fontSize: 16, color: colors.onAccent },
+    modalTitle: { fontFamily: fonts.medium, fontSize: 17, color: colors.ink },
+    modalEmpty: { gap: 14, paddingVertical: 6 },
+    modalBody: {
+      fontFamily: fonts.regular,
+      fontSize: 13,
+      color: colors.muted,
+      lineHeight: 19,
+    },
+    modalList: { maxHeight: 320 },
+    peerOption: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+      paddingVertical: 10,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.border,
+    },
+    textHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 16,
+      paddingTop: 12,
+      paddingBottom: 6,
+    },
+    textHeaderTitle: {
+      fontFamily: fonts.medium,
+      fontSize: 13,
+      color: colors.muted,
+    },
+    chatContent: {
+      paddingHorizontal: 16,
+      paddingTop: 6,
+      paddingBottom: 16,
+      gap: 10,
+    },
+    chatRow: {
+      flexDirection: 'row',
+    },
+    chatRowSent: {
+      justifyContent: 'flex-end',
+    },
+    chatRowReceived: {
+      justifyContent: 'flex-start',
+    },
+    chatBubble: {
+      maxWidth: '84%',
+      borderRadius: radius.card,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      gap: 6,
+    },
+    chatBubbleSent: {
+      backgroundColor: colors.ink,
+    },
+    chatBubbleReceived: {
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    chatSender: {
+      fontFamily: fonts.medium,
+      fontSize: 11,
+    },
+    chatSenderSent: {
+      color: colors.onInk,
+      opacity: 0.72,
+    },
+    chatSenderReceived: {
+      color: colors.muted,
+    },
+    chatText: {
+      fontFamily: fonts.regular,
+      fontSize: 14,
+      lineHeight: 20,
+    },
+    chatTextSent: {
+      color: colors.onInk,
+    },
+    chatTextReceived: {
+      color: colors.ink,
+    },
+    chatError: {
+      fontFamily: fonts.regular,
+      fontSize: 11,
+      color: colors.error,
+    },
+    chatErrorSent: {
+      color: colors.onInk,
+      opacity: 0.85,
+    },
+    chatFooter: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 12,
+      marginTop: 2,
+    },
+    chatTime: {
+      fontFamily: fonts.regular,
+      fontSize: 11,
+      fontVariant: ['tabular-nums'],
+    },
+    chatTimeSent: {
+      color: colors.onInk,
+      opacity: 0.7,
+    },
+    chatTimeReceived: {
+      color: colors.muted,
+    },
+    copyBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: radius.pill,
+    },
+    copyBtnSent: {
+      backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    },
+    copyBtnReceived: {
+      backgroundColor: colors.surface,
+    },
+    copyBtnText: {
+      fontFamily: fonts.medium,
+      fontSize: 11,
+    },
+    copyBtnTextSent: {
+      color: colors.onInk,
+    },
+    copyBtnTextReceived: {
+      color: colors.ink,
+    },
+    composerWrap: {
+      flexDirection: 'row',
+      alignItems: 'flex-end',
+      gap: 10,
+      paddingHorizontal: 16,
+      paddingVertical: 12,
+      backgroundColor: colors.white,
+      borderTopWidth: 1,
+      borderTopColor: colors.border,
+    },
+    composerBox: {
+      flex: 1,
+      minHeight: TOUCH_TARGET_MIN,
+      maxHeight: 132,
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    composerInput: {
+      fontFamily: fonts.regular,
+      fontSize: 14,
+      color: colors.ink,
+      minHeight: 28,
+      maxHeight: 96,
+      padding: 0,
+    },
+    byteCounter: {
+      fontFamily: fonts.regular,
+      fontSize: 11,
+      color: colors.muted,
+      textAlign: 'right',
+      marginTop: 4,
+      fontVariant: ['tabular-nums'],
+    },
+    byteCounterError: {
+      color: colors.error,
+    },
   });
