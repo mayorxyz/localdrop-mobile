@@ -183,6 +183,29 @@ jobs:
             echo "::warning::Release APK certificate DN did not match 'Android Debug'; inspect printed certs above."
           fi
 
+          # Inspect merged manifest with apkanalyzer and fail if SEND/SEND_MULTIPLE intent filters are missing
+          APKANALYZER="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          if [ ! -x "$APKANALYZER" ]; then
+            APKANALYZER="$(find "$ANDROID_HOME" -name apkanalyzer -type f | head -n 1)"
+          fi
+          if [ -z "$APKANALYZER" ] || [ ! -x "$APKANALYZER" ]; then
+            echo "::error::apkanalyzer not found under ANDROID_HOME"
+            exit 1
+          fi
+          MANIFEST_XML="$("$APKANALYZER" manifest print "$APK_PATH")"
+          echo "--- Merged AndroidManifest.xml ---"
+          echo "$MANIFEST_XML"
+          echo "----------------------------------"
+          if ! echo "$MANIFEST_XML" | grep -q "android.intent.action.SEND"; then
+            echo "::error::Merged manifest is missing android.intent.action.SEND intent filter!"
+            exit 1
+          fi
+          if ! echo "$MANIFEST_XML" | grep -q "android.intent.action.SEND_MULTIPLE"; then
+            echo "::error::Merged manifest is missing android.intent.action.SEND_MULTIPLE intent filter!"
+            exit 1
+          fi
+          echo "Confirmed: Merged manifest contains both SEND and SEND_MULTIPLE intent filters."
+
       - name: Upload LocalDrop-Android APK artifact
         uses: actions/upload-artifact@v4
         with:
