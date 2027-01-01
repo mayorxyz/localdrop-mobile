@@ -31,6 +31,7 @@ class LocalDropNativeModule : Module() {
     private var client: LocalDropHttpClient? = null
     private var discovery: LocalDropDiscovery? = null
     private var storage: LocalDropStorage? = null
+    private var trustStore: LocalDropTrustStore? = null
     private var appsHelper: LocalDropApps? = null
     private var mediaHelper: LocalDropMedia? = null
     private var wifiLock: LocalDropWifiLock? = null
@@ -145,6 +146,7 @@ class LocalDropNativeModule : Module() {
         return client ?: LocalDropHttpClient(
             context = ctx,
             wifiLock = ensureWifiLock(),
+            trustStore = ensureTrustStore(),
             onProgress = { event -> sendEvent("onTransferProgress", event) },
             onUploadActivityChanged = { syncTransferForegroundService() }
         ).also { client = it }
@@ -285,6 +287,11 @@ class LocalDropNativeModule : Module() {
         return storage ?: LocalDropStorage(ctx).also { storage = it }
     }
 
+    private fun ensureTrustStore(): LocalDropTrustStore {
+        val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+        return trustStore ?: LocalDropTrustStore(ctx.applicationContext).also { trustStore = it }
+    }
+
     private fun ensureApps(): LocalDropApps {
         val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
         LocalDropInstallReceiver.currentActivityProvider = { appContext.currentActivity }
@@ -409,6 +416,7 @@ class LocalDropNativeModule : Module() {
                 deviceName = activeName,
                 wifiLock = ensureWifiLock(),
                 storage = saveStorage,
+                trustStore = ensureTrustStore(),
                 onSaveLocationFallback = { fallback ->
                     sendEvent("onSaveLocationChanged", fallback.toMap())
                 },
@@ -553,8 +561,24 @@ class LocalDropNativeModule : Module() {
             location.toMap()
         }
 
-        AsyncFunction("respondToIncoming") { requestId: String, accepted: Boolean, reason: String? ->
-            server?.resolveApproval(requestId, accepted, reason)
+        AsyncFunction("respondToIncoming") { requestId: String, accepted: Boolean, reason: String?, alwaysAccept: Boolean? ->
+            server?.resolveApproval(requestId, accepted, reason, alwaysAccept == true)
+        }
+
+        AsyncFunction("getAutoReceiveMode") {
+            ensureTrustStore().getAutoReceiveMode()
+        }
+
+        AsyncFunction("setAutoReceiveMode") { mode: String ->
+            ensureTrustStore().setAutoReceiveMode(mode)
+        }
+
+        AsyncFunction("getTrustedDevices") {
+            ensureTrustStore().listTrustedDevices()
+        }
+
+        AsyncFunction("removeTrustedDevice") { deviceId: String ->
+            ensureTrustStore().removeTrustedDevice(deviceId)
         }
 
         AsyncFunction("fetchPeerInfo").Coroutine { ip: String, port: Int ->
@@ -603,9 +627,9 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("requestTransfer").Coroutine { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>> ->
+        AsyncFunction("requestTransfer").Coroutine { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>>, targetPeerId: String? ->
             withContext(Dispatchers.IO) {
-                ensureClient().requestTransfer(ip, port, sender, files)
+                ensureClient().requestTransfer(ip, port, sender, files, targetPeerId?.trim().orEmpty())
             }
         }
 
@@ -960,6 +984,7 @@ class LocalDropNativeModule : Module() {
             wifiLock?.forceRelease()
             wifiLock = null
             storage = null
+            trustStore = null
             appsHelper = null
             mediaHelper = null
             streamStopExecutor.shutdownNow()

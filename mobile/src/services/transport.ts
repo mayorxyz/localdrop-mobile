@@ -1,5 +1,6 @@
 import {
   LocalDropNativeBridge,
+  NativeAutoReceiveMode,
   NativeDiscoveryStatus,
   NativeFolderSelection,
   NativeIncomingStreamRequest,
@@ -18,6 +19,7 @@ import {
   NativeStreamStoppedPayload,
   NativeTransferProgressPayload,
   NativeTransferRequestPayload,
+  NativeTrustedDevice,
   NativeUploadResult,
   NativeUploadStatusResult,
 } from 'localdrop-native';
@@ -254,9 +256,28 @@ export async function sendHelloToPeer(ip: string, port = PROTOCOL_PORT): Promise
 export async function respondToIncomingRequest(
   requestId: string,
   accepted: boolean,
-  reason?: string
+  reason?: string,
+  alwaysAccept = false
 ): Promise<string | null> {
-  return LocalDropNativeBridge.respondToIncoming(requestId, accepted, reason);
+  return LocalDropNativeBridge.respondToIncoming(requestId, accepted, reason, alwaysAccept);
+}
+
+export async function getNativeAutoReceiveMode(): Promise<NativeAutoReceiveMode> {
+  return LocalDropNativeBridge.getAutoReceiveMode();
+}
+
+export async function setNativeAutoReceiveMode(
+  mode: NativeAutoReceiveMode
+): Promise<NativeAutoReceiveMode> {
+  return LocalDropNativeBridge.setAutoReceiveMode(mode);
+}
+
+export async function getNativeTrustedDevices(): Promise<NativeTrustedDevice[]> {
+  return LocalDropNativeBridge.getTrustedDevices();
+}
+
+export async function removeNativeTrustedDevice(deviceId: string): Promise<boolean> {
+  return LocalDropNativeBridge.removeTrustedDevice(deviceId);
 }
 
 export async function requestTransferToPeer(params: {
@@ -278,7 +299,8 @@ export async function requestTransferToPeer(params: {
       ...(f.kind ? { kind: f.kind } : {}),
       folderId: f.folderId,
       relativePath: f.relativePath,
-    }))
+    })),
+    params.peer.id
   );
   return TransferAcceptResponseSchema.parse(rawAccept);
 }

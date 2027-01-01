@@ -14,6 +14,7 @@ import {
   RequiredPermissionsState,
 } from '../services/permissions';
 import {
+  AutoReceiveMode,
   classifyFileCategory,
   DeviceInfo,
   DeviceNameSchema,
@@ -32,26 +33,31 @@ import {
   TextMessageItemSchema,
   TRANSFER_TOKEN_EXPIRY_MS,
   TransferRecord,
+  TrustedDeviceEntry,
   utf8ByteLength,
 } from '../shared/protocol';
 import {
   announcePeerNow,
   cancelNativeSession,
   fetchPeerInfoByIp,
+  getNativeAutoReceiveMode,
   getNativeIdentityAndStorage,
   getNativeDiscoveryStatus,
   getNativeLocalIps,
   getNativeSaveLocation,
+  getNativeTrustedDevices,
   getRemoteUploadStatus,
   installNativePackage,
   openStreamInExternalPlayer,
   prepareAppArchive,
+  removeNativeTrustedDevice,
   requestTransferToPeer,
   resetNativeSaveFolder,
   respondToIncomingRequest,
   respondToIncomingStreamRequest,
   restartPeerDiscovery,
   sendHelloToPeer,
+  setNativeAutoReceiveMode,
   setNativeCustomSaveFolder,
   setNativeSaveFolder,
   setTransferForegroundState,
@@ -411,6 +417,83 @@ const pendingIncomingTextBySession = new Map<
   Map<string, { peerId: string; peerName: string; peerIp: string }>
 >();
 
+const completedFileMetaBySession = new Map<
+  string,
+  Map<string, { savedPath?: string; savedUri?: string; sha256?: boolean; errorMessage?: string }>
+>();
+
+function buildIncomingTransferState(
+  payload: NativeTransferRequestPayload,
+  senderIp: string,
+  trusted: boolean
+): {
+  sessionId: string;
+  peer: DeviceInfo;
+  textItems: FileDescriptor[];
+  records: TransferRecord[];
+  isTextOnly: boolean;
+} {
+  const sessionId = payload.sessionId ?? payload.requestId;
+  const peer: DeviceInfo = {
+    ...payload.sender,
+    ip: senderIp,
+    online: true,
+    trusted,
+    lastSeenMs: Date.now(),
+    platform: 'Sender',
+  };
+  const cleanedIncomingFiles: FileDescriptor[] = payload.files.map((f) => ({
+    ...f,
+    kind: f.kind ?? undefined,
+    folderId: f.folderId ?? undefined,
+    relativePath: f.relativePath ?? undefined,
+  }));
+  const textItems = cleanedIncomingFiles.filter((f) => isTextTransferFile(f));
+  const fileItems = cleanedIncomingFiles.filter((f) => !isTextTransferFile(f));
+
+  if (textItems.length > 0) {
+    const map = pendingIncomingTextBySession.get(sessionId) ?? new Map();
+    for (const item of textItems) {
+      map.set(item.id, {
+        peerId: peer.id,
+        peerName: peer.name,
+        peerIp: peer.ip,
+      });
+    }
+    pendingIncomingTextBySession.set(sessionId, map);
+  }
+
+  const rowGroups = groupTransferFilesIntoRows(fileItems, payload.folders);
+  const records: TransferRecord[] = rowGroups.map((group, idx) => ({
+    id: `in-${sessionId}-${idx}`,
+    sessionId,
+    fileId: group.kind === 'file' ? group.files[0].id : undefined,
+    direction: 'received',
+    status: 'receiving',
+    peer,
+    files: group.files,
+    folder: group.folder,
+    completedFileCount: 0,
+    totalBytes: group.totalBytes,
+    transferredBytes: 0,
+    speedBytesPerSec: 0,
+    etaSeconds: null,
+    dateGroup: 'Session',
+    timestampLabel: nowTimeLabel(),
+    speedHistory: [{ label: '0s', mbps: 0 }],
+    resumable: true,
+    verifiedSha256: false,
+  }));
+
+  return {
+    sessionId,
+    peer,
+    textItems,
+    records,
+    isTextOnly: textItems.length > 0 && fileItems.length === 0,
+  };
+}
+
 async function readSavedTextHistory(): Promise<TextMessageItem[]> {
   if (!TEXT_HISTORY_FILE) return [];
   try {
@@ -485,7 +568,9 @@ interface LocalDropStore {
   saveFolderId: string;
   saveLocation: NativeSaveLocation;
   saveLocationNotice: string | null;
+  autoReceiveMode: AutoReceiveMode;
   autoAcceptTrusted: boolean;
+  trustedDevices: TrustedDeviceEntry[];
   wifiOnly: boolean;
   darkMode: boolean;
   filter: TimelineFilter;
@@ -550,13 +635,15 @@ interface LocalDropStore {
     savedPath?: string;
     fileName: string;
   }) => Promise<{ ok: boolean; message: string; permissionRequired?: boolean }>;
-  acceptIncoming: () => Promise<void>;
+  acceptIncoming: (options?: { alwaysAccept?: boolean }) => Promise<void>;
   declineIncoming: () => Promise<void>;
   cancelTransfer: (transferId: string) => Promise<void>;
   retryTransfer: (transferId: string) => Promise<void>;
   clearCompleted: () => void;
   updateDeviceName: (name: string) => Promise<{ ok: boolean; error?: string }>;
   setSaveFolderId: (id: string) => Promise<void>;
+  refreshTrustedDevices: () => Promise<void>;
+  setAutoReceiveMode: (mode: AutoReceiveMode) => Promise<void>;
   setAutoAcceptTrusted: (val: boolean) => void;
   setWifiOnly: (val: boolean) => void;
   setDarkMode: (enabled: boolean) => void;
@@ -582,7 +669,9 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   saveFolderId: 'downloads',
   saveLocation: DEFAULT_SAVE_LOCATION,
   saveLocationNotice: null,
+  autoReceiveMode: 'off',
   autoAcceptTrusted: false,
+  trustedDevices: [],
   wifiOnly: true,
   darkMode: false,
   filter: 'all',
@@ -623,9 +712,10 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         if (peer.id && peer.id === get().localDeviceId) return;
         set((state) => {
           const existing = state.peers.find((p) => p.id === peer.id);
+          const isTrusted = state.trustedDevices.some((t) => t.id === peer.id);
           const merged: DeviceInfo = existing
-            ? { ...existing, ...peer, trusted: existing.trusted, online: true }
-            : peer;
+            ? { ...existing, ...peer, trusted: isTrusted, online: true }
+            : { ...peer, trusted: isTrusted };
           const rest = state.peers.filter((p) => p.id !== peer.id);
           return {
             peers: [merged, ...rest],
@@ -656,8 +746,63 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         });
       },
       onIncomingRequest: (payload) => {
-        const senderPeer = get().peers.find((p) => p.id === payload.sender.id);
-        const shouldAutoAccept = get().autoAcceptTrusted && senderPeer?.trusted === true;
+        if (payload.autoAccepted === true) {
+          const { sessionId, peer, records, isTextOnly } = buildIncomingTransferState(
+            payload,
+            payload.senderIp,
+            payload.trustedVerified === true
+          );
+          set((state) => {
+            const earlyProgress = state.fileProgressBySession[sessionId] ?? {};
+            const earlyStatuses = state.fileStatusBySession[sessionId] ?? {};
+            const earlyMeta = completedFileMetaBySession.get(sessionId);
+            const reconciledRecords = records.map((row) => {
+              const rowStatuses = row.files
+                .map((f) => earlyStatuses[f.id])
+                .filter((s): s is NativeTransferProgressPayload['status'] => Boolean(s));
+              if (rowStatuses.length === 0) return row;
+              const completedCount = rowStatuses.filter((s) => s === 'completed').length;
+              const rowTransferred = row.files.reduce(
+                (sum, f) => sum + (earlyProgress[f.id] ?? 0),
+                0
+              );
+              const firstMeta = row.files
+                .map((f) => earlyMeta?.get(f.id))
+                .find((m) => m && (m.savedUri || m.savedPath || m.sha256 || m.errorMessage));
+              const allCompleted = completedCount >= Math.max(1, row.files.length);
+              const anyFailed = rowStatuses.includes('failed');
+              const anyCancelled = rowStatuses.includes('cancelled');
+              const status: TransferRecord['status'] = allCompleted
+                ? 'completed'
+                : anyFailed
+                ? 'failed'
+                : anyCancelled
+                ? 'cancelled'
+                : 'receiving';
+              return {
+                ...row,
+                status,
+                completedFileCount: completedCount,
+                transferredBytes: Math.min(row.totalBytes, rowTransferred),
+                savedPath: firstMeta?.savedPath ?? row.savedPath,
+                savedUri: firstMeta?.savedUri ?? row.savedUri,
+                verifiedSha256: firstMeta?.sha256 ? true : row.verifiedSha256,
+                errorMessage: firstMeta?.errorMessage ?? row.errorMessage,
+              };
+            });
+            return {
+              transfers:
+                reconciledRecords.length > 0
+                  ? [...reconciledRecords, ...state.transfers]
+                  : state.transfers,
+              statusBanner: isTextOnly
+                ? `Auto-received message from ${peer.name}`
+                : `Auto-received from ${peer.name}`,
+              statusBannerTone: 'info' as const,
+            };
+          });
+          return;
+        }
         set({
           incoming: {
             requestId: payload.requestId,
@@ -665,9 +810,6 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             payload,
           },
         });
-        if (shouldAutoAccept) {
-          void get().acceptIncoming();
-        }
       },
       onSaveLocationChanged: (location) => {
         const notice =
@@ -748,9 +890,9 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
             const msgItem: TextMessageItem = {
               id: `in-txt-${event.sessionId}-${event.fileId}`,
               direction: 'received',
-              peerId: meta?.peerId ?? 'peer',
-              peerName: meta?.peerName ?? 'Nearby device',
-              peerIp: meta?.peerIp,
+              peerId: meta?.peerId ?? event.senderId ?? 'peer',
+              peerName: meta?.peerName ?? event.senderName ?? 'Nearby device',
+              peerIp: meta?.peerIp ?? event.senderIp ?? undefined,
               text: safeText,
               timestampMs: now,
               timestampLabel: nowTimeLabel(),
@@ -790,6 +932,17 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
 
           const hasMatch = state.transfers.some((t) => t.sessionId === event.sessionId);
           if (!hasMatch) {
+            if (event.savedPath || event.savedUri || event.sha256 || event.errorMessage) {
+              const metaMap = completedFileMetaBySession.get(event.sessionId) ?? new Map();
+              const prevMeta = metaMap.get(event.fileId);
+              metaMap.set(event.fileId, {
+                savedPath: event.savedPath ?? prevMeta?.savedPath,
+                savedUri: event.savedUri ?? prevMeta?.savedUri,
+                sha256: event.sha256 ? true : prevMeta?.sha256,
+                errorMessage: event.errorMessage ?? prevMeta?.errorMessage,
+              });
+              completedFileMetaBySession.set(event.sessionId, metaMap);
+            }
             return {
               fileProgressBySession: {
                 ...state.fileProgressBySession,
@@ -923,8 +1076,14 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     }, 15_000);
 
     try {
-      const { deviceId, deviceName, freeStorageBytes, localIps, saveLocation } =
-        await getNativeIdentityAndStorage();
+      const [{ deviceId, deviceName, freeStorageBytes, localIps, saveLocation }, mode, trusted] =
+        await Promise.all([
+          getNativeIdentityAndStorage(),
+          getNativeAutoReceiveMode().catch(() => 'off' as AutoReceiveMode),
+          getNativeTrustedDevices().catch(() => [] as TrustedDeviceEntry[]),
+        ]);
+      const normalizedMode: AutoReceiveMode =
+        mode === 'trusted' || mode === 'everyone' ? mode : 'off';
       const activeName =
         deviceName && deviceName.trim().length > 0 ? deviceName.trim().slice(0, 32) : get().localDeviceName;
       const nextSaveLocation = saveLocation ?? DEFAULT_SAVE_LOCATION;
@@ -939,6 +1098,9 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
         localIps,
         localIp: localIps[0] ?? '',
         saveLocation: nextSaveLocation,
+        autoReceiveMode: normalizedMode,
+        autoAcceptTrusted: normalizedMode === 'trusted',
+        trustedDevices: trusted,
         ...(fallbackMsg
           ? {
               saveLocationNotice: fallbackMsg,
@@ -1203,15 +1365,20 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   },
 
   togglePeerTrusted: (peerId) => {
-    set((state) => ({
-      peers: state.peers.map((p) => (p.id === peerId ? { ...p, trusted: !p.trusted } : p)),
-    }));
+    const isTrusted = get().trustedDevices.some((t) => t.id === peerId);
+    if (isTrusted) {
+      get().removeTrustedPeer(peerId);
+    }
   },
 
   removeTrustedPeer: (peerId) => {
     set((state) => ({
+      trustedDevices: state.trustedDevices.filter((t) => t.id !== peerId),
       peers: state.peers.map((p) => (p.id === peerId ? { ...p, trusted: false } : p)),
+      statusBanner: 'Removed trusted device',
+      statusBannerTone: 'info',
     }));
+    void removeNativeTrustedDevice(peerId).catch(() => undefined);
   },
 
   addSelectedFiles: (files) => {
@@ -1790,66 +1957,15 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     void writeSavedTextHistory([]);
   },
 
-  acceptIncoming: async () => {
+  acceptIncoming: async (options) => {
     const incoming = get().incoming;
     if (!incoming) return;
-    const sessionId = incoming.payload.sessionId ?? incoming.requestId;
-
-    const peer: DeviceInfo = {
-      ...incoming.payload.sender,
-      ip: incoming.senderIp,
-      online: true,
-      trusted: false,
-      lastSeenMs: Date.now(),
-      platform: 'Sender',
-    };
-
-    const cleanedIncomingFiles: FileDescriptor[] = incoming.payload.files.map((f) => ({
-      ...f,
-      kind: f.kind ?? undefined,
-      folderId: f.folderId ?? undefined,
-      relativePath: f.relativePath ?? undefined,
-    }));
-
-    const textItems = cleanedIncomingFiles.filter((f) => isTextTransferFile(f));
-    const fileItems = cleanedIncomingFiles.filter((f) => !isTextTransferFile(f));
-
-    if (textItems.length > 0) {
-      const map = pendingIncomingTextBySession.get(sessionId) ?? new Map();
-      for (const item of textItems) {
-        map.set(item.id, {
-          peerId: peer.id,
-          peerName: peer.name,
-          peerIp: peer.ip,
-        });
-      }
-      pendingIncomingTextBySession.set(sessionId, map);
-    }
-
-    const rowGroups = groupTransferFilesIntoRows(
-      fileItems,
-      incoming.payload.folders
+    const alwaysAccept = options?.alwaysAccept === true;
+    const { sessionId, peer, records } = buildIncomingTransferState(
+      incoming.payload,
+      incoming.senderIp,
+      alwaysAccept || incoming.payload.trustedVerified === true
     );
-    const records: TransferRecord[] = rowGroups.map((group, idx) => ({
-      id: `in-${sessionId}-${idx}`,
-      sessionId,
-      fileId: group.kind === 'file' ? group.files[0].id : undefined,
-      direction: 'received',
-      status: 'receiving',
-      peer,
-      files: group.files,
-      folder: group.folder,
-      completedFileCount: 0,
-      totalBytes: group.totalBytes,
-      transferredBytes: 0,
-      speedBytesPerSec: 0,
-      etaSeconds: null,
-      dateGroup: 'Session',
-      timestampLabel: nowTimeLabel(),
-      speedHistory: [{ label: '0s', mbps: 0 }],
-      resumable: true,
-      verifiedSha256: false,
-    }));
     const recordIds = new Set(records.map((r) => r.id));
 
     // Register rows before releasing the sender so fast uploads never race ahead.
@@ -1864,7 +1980,12 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     }));
 
     try {
-      const resolvedId = await respondToIncomingRequest(incoming.requestId, true);
+      const resolvedId = await respondToIncomingRequest(
+        incoming.requestId,
+        true,
+        undefined,
+        alwaysAccept
+      );
       if (!resolvedId) {
         pendingIncomingTextBySession.delete(sessionId);
         set((state) => ({
@@ -1876,6 +1997,14 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           ...(records.length === 0
             ? { statusBanner: 'Request expired before it was accepted', statusBannerTone: 'warning' as const }
             : {}),
+        }));
+      } else if (alwaysAccept) {
+        const updatedTrusted = await getNativeTrustedDevices().catch(() => get().trustedDevices);
+        set((state) => ({
+          trustedDevices: updatedTrusted,
+          peers: state.peers.map((p) => (p.id === peer.id ? { ...p, trusted: true } : p)),
+          statusBanner: `Trusted ${peer.name} and receiving`,
+          statusBannerTone: 'info',
         }));
       }
     } catch (e) {
@@ -2049,7 +2178,40 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     await setNativeSaveFolder(id);
   },
 
-  setAutoAcceptTrusted: (val) => set({ autoAcceptTrusted: val }),
+  refreshTrustedDevices: async () => {
+    try {
+      const list = await getNativeTrustedDevices();
+      const trustedIds = new Set(list.map((d) => d.id));
+      set((state) => ({
+        trustedDevices: list,
+        peers: state.peers.map((p) => ({ ...p, trusted: trustedIds.has(p.id) })),
+      }));
+    } catch {
+      // Keep current list if native bridge is temporarily unavailable.
+    }
+  },
+
+  setAutoReceiveMode: async (mode) => {
+    const clean: AutoReceiveMode =
+      mode === 'trusted' || mode === 'everyone' ? mode : 'off';
+    set({
+      autoReceiveMode: clean,
+      autoAcceptTrusted: clean === 'trusted',
+    });
+    try {
+      const saved = await setNativeAutoReceiveMode(clean);
+      set({
+        autoReceiveMode: saved,
+        autoAcceptTrusted: saved === 'trusted',
+      });
+    } catch {
+      // Keep local choice if bridge call fails momentarily.
+    }
+  },
+
+  setAutoAcceptTrusted: (val) => {
+    void get().setAutoReceiveMode(val ? 'trusted' : 'off');
+  },
   setWifiOnly: (val) => set({ wifiOnly: val }),
   setDarkMode: (enabled) => {
     set({ darkMode: enabled });

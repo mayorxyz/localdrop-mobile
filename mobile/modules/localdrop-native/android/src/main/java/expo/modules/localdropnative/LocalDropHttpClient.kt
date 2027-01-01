@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class LocalDropHttpClient(
     private val context: Context,
     private val wifiLock: LocalDropWifiLock,
+    private val trustStore: LocalDropTrustStore,
     private val onProgress: (Map<String, Any?>) -> Unit,
     private val onUploadActivityChanged: () -> Unit = {}
 ) {
@@ -260,7 +261,8 @@ class LocalDropHttpClient(
         ip: String,
         port: Int,
         sender: Map<String, Any?>,
-        files: List<Map<String, Any?>>
+        files: List<Map<String, Any?>>,
+        targetPeerId: String = ""
     ): Map<String, Any?> {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Enter a valid local IPv4 address" }
         val safePort = port.coerceIn(1024, 65535)
@@ -292,6 +294,11 @@ class LocalDropHttpClient(
         val bytes = payload.toString().toByteArray(Charsets.UTF_8)
 
         val url = URL("http://$ip:$safePort/request")
+        val savedTrustToken = if (targetPeerId.isNotEmpty()) {
+            trustStore.getOutgoingTrustToken(targetPeerId)
+        } else {
+            null
+        }
         val conn = openLanConnection(ip, url).apply {
             requestMethod = "POST"
             doOutput = true
@@ -301,6 +308,9 @@ class LocalDropHttpClient(
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Connection", "keep-alive")
             setRequestProperty("Accept-Encoding", "identity")
+            if (!savedTrustToken.isNullOrEmpty()) {
+                setRequestProperty("X-LocalDrop-Trust-Token", savedTrustToken)
+            }
         }
 
         return try {
@@ -319,6 +329,10 @@ class LocalDropHttpClient(
                     "token" to "",
                     "reason" to reason
                 )
+            }
+            val receivedTrustToken = json.optString("trustToken", "").trim()
+            if (targetPeerId.isNotEmpty() && receivedTrustToken.length >= 32) {
+                trustStore.saveOutgoingTrustToken(targetPeerId, receivedTrustToken)
             }
             val sessionId = json.optString("sessionId", "").ifEmpty { token.take(24) }
             cancelledSessions[sessionId] = AtomicBoolean(false)

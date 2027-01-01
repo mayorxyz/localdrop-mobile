@@ -38,10 +38,22 @@ export interface NativePeerLostPayload {
   ip: string;
 }
 
+export type NativeAutoReceiveMode = 'off' | 'trusted' | 'everyone';
+
+export interface NativeTrustedDevice {
+  id: string;
+  name: string;
+  type: 'phone' | 'tablet' | 'desktop' | 'laptop';
+  ip: string;
+  pairedAtMs: number;
+}
+
 export interface NativeTransferRequestPayload {
   requestId: string;
   sessionId?: string;
   senderIp: string;
+  autoAccepted?: boolean;
+  trustedVerified?: boolean;
   sender: {
     id: string;
     name: string;
@@ -84,6 +96,9 @@ export interface NativeTransferProgressPayload {
   savedUri?: string | null;
   sha256?: string | null;
   textContent?: string | null;
+  senderId?: string | null;
+  senderName?: string | null;
+  senderIp?: string | null;
 }
 
 export interface NativeAcceptResponse {
@@ -265,14 +280,24 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
   announceNow(): Promise<void>;
   updateDeviceName(name: string): Promise<string>;
   setSaveFolder(folder: string): Promise<NativeSaveLocation>;
-  respondToIncoming(requestId: string, accepted: boolean, reason: string | null): Promise<string | null>;
+  respondToIncoming(
+    requestId: string,
+    accepted: boolean,
+    reason: string | null,
+    alwaysAccept: boolean
+  ): Promise<string | null>;
+  getAutoReceiveMode(): Promise<NativeAutoReceiveMode>;
+  setAutoReceiveMode(mode: NativeAutoReceiveMode): Promise<NativeAutoReceiveMode>;
+  getTrustedDevices(): Promise<NativeTrustedDevice[]>;
+  removeTrustedDevice(deviceId: string): Promise<boolean>;
   fetchPeerInfo(ip: string, port: number): Promise<NativePeerInfo>;
   sendHello(ip: string, port: number): Promise<NativePeerInfo>;
   requestTransfer(
     ip: string,
     port: number,
     sender: Record<string, unknown>,
-    files: Array<Record<string, unknown>>
+    files: Array<Record<string, unknown>>,
+    targetPeerId: string | null
   ): Promise<NativeAcceptResponse>;
   getUploadStatus(
     ip: string,
@@ -351,8 +376,19 @@ export const LocalDropNativeBridge = {
   updateDeviceName: (name: string): Promise<string> => LocalDropNative.updateDeviceName(name),
   setSaveFolder: (folder: string): Promise<NativeSaveLocation> =>
     LocalDropNative.setSaveFolder(folder),
-  respondToIncoming: (requestId: string, accepted: boolean, reason?: string): Promise<string | null> =>
-    LocalDropNative.respondToIncoming(requestId, accepted, reason ?? null),
+  respondToIncoming: (
+    requestId: string,
+    accepted: boolean,
+    reason?: string,
+    alwaysAccept = false
+  ): Promise<string | null> =>
+    LocalDropNative.respondToIncoming(requestId, accepted, reason ?? null, alwaysAccept),
+  getAutoReceiveMode: (): Promise<NativeAutoReceiveMode> => LocalDropNative.getAutoReceiveMode(),
+  setAutoReceiveMode: (mode: NativeAutoReceiveMode): Promise<NativeAutoReceiveMode> =>
+    LocalDropNative.setAutoReceiveMode(mode),
+  getTrustedDevices: (): Promise<NativeTrustedDevice[]> => LocalDropNative.getTrustedDevices(),
+  removeTrustedDevice: (deviceId: string): Promise<boolean> =>
+    LocalDropNative.removeTrustedDevice(deviceId),
   fetchPeerInfo: (ip: string, port = 45455): Promise<NativePeerInfo> =>
     LocalDropNative.fetchPeerInfo(ip, port),
   sendHello: (ip: string, port = 45455): Promise<NativePeerInfo> =>
@@ -361,9 +397,10 @@ export const LocalDropNativeBridge = {
     ip: string,
     port: number,
     sender: Record<string, unknown>,
-    files: Array<Record<string, unknown>>
+    files: Array<Record<string, unknown>>,
+    targetPeerId?: string | null
   ): Promise<NativeAcceptResponse> =>
-    LocalDropNative.requestTransfer(ip, port, sender, files),
+    LocalDropNative.requestTransfer(ip, port, sender, files, targetPeerId ?? null),
   getUploadStatus: (
     ip: string,
     port: number,

@@ -68,7 +68,7 @@ data class IncomingSession(
 data class PendingApproval(
     val requestId: String,
     val sessionId: String,
-    val deferred: CompletableDeferred<Pair<Boolean, String?>>
+    val deferred: CompletableDeferred<Triple<Boolean, String?, Boolean>>
 )
 
 data class ActiveStreamSession(
@@ -110,6 +110,7 @@ class LocalDropHttpServer(
     @Volatile private var deviceName: String,
     private val wifiLock: LocalDropWifiLock,
     private val storage: LocalDropStorage,
+    private val trustStore: LocalDropTrustStore,
     private val onSaveLocationFallback: (LocalDropSaveLocation) -> Unit,
     private val onHelloPeer: (id: String, name: String, wireType: String, ip: String, port: Int) -> Unit,
     private val onIncomingRequest: (Map<String, Any?>) -> Unit,
@@ -256,7 +257,7 @@ class LocalDropHttpServer(
         running.set(false)
         sweeper?.shutdownNow()
         sweeper = null
-        pendingApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
+        pendingApprovals.values.forEach { it.deferred.complete(Triple(false, "Server stopped", false)) }
         pendingApprovals.clear()
         pendingStreamApprovals.values.forEach { it.deferred.complete(false to "Server stopped") }
         pendingStreamApprovals.clear()
@@ -277,9 +278,14 @@ class LocalDropHttpServer(
         executor.shutdownNow()
     }
 
-    fun resolveApproval(requestId: String, accepted: Boolean, reason: String?): String? {
+    fun resolveApproval(
+        requestId: String,
+        accepted: Boolean,
+        reason: String?,
+        alwaysAccept: Boolean = false
+    ): String? {
         val pending = pendingApprovals.remove(requestId) ?: return null
-        pending.deferred.complete(accepted to reason)
+        pending.deferred.complete(Triple(accepted, reason, accepted && alwaysAccept))
         return if (accepted) pending.sessionId else null
     }
 
@@ -610,10 +616,22 @@ class LocalDropHttpServer(
             return true
         }
 
+        val providedTrustToken = headers["x-localdrop-trust-token"]?.trim().orEmpty()
+            .ifEmpty { json.optString("trustToken", "").trim() }
+        val trustedVerified = trustStore.verifyIncomingTrust(senderId, providedTrustToken)
+        if (trustedVerified) {
+            trustStore.updateTrustedDeviceMetadata(senderId, senderName, senderIp)
+        }
+        val autoReceiveMode = trustStore.getAutoReceiveMode()
+        val autoAccepted = when (autoReceiveMode) {
+            LocalDropTrustStore.MODE_EVERYONE -> true
+            LocalDropTrustStore.MODE_TRUSTED -> trustedVerified
+            else -> false
+        }
+
         val requestId = LocalDropSecurity.generateId("req")
         val sessionId = LocalDropSecurity.generateId("sess")
-        val deferred = CompletableDeferred<Pair<Boolean, String?>>()
-        pendingApprovals[requestId] = PendingApproval(requestId, sessionId, deferred)
+        val uiSenderType = LocalDropDiscovery.mapWireTypeToUi(wireType)
 
         val filesPayload = parsedFiles.values.map {
             mapOf(
@@ -628,15 +646,65 @@ class LocalDropHttpServer(
             )
         }
 
+        if (autoAccepted) {
+            val token = LocalDropSecurity.generateToken()
+            sessions[sessionId] = IncomingSession(
+                sessionId = sessionId,
+                token = token,
+                senderId = senderId,
+                senderIp = senderIp,
+                senderName = senderName,
+                files = parsedFiles
+            )
+            onTransferActivityChanged()
+
+            onIncomingRequest(
+                mapOf(
+                    "requestId" to requestId,
+                    "sessionId" to sessionId,
+                    "senderIp" to senderIp,
+                    "autoAccepted" to true,
+                    "trustedVerified" to trustedVerified,
+                    "sender" to mapOf(
+                        "id" to senderId,
+                        "name" to senderName,
+                        "type" to uiSenderType,
+                        "port" to senderPort,
+                        "version" to LocalDropDiscovery.PROTOCOL_VERSION
+                    ),
+                    "files" to filesPayload,
+                    "folders" to foldersPayload,
+                    "totalSize" to totalSize
+                )
+            )
+
+            val isTextOnly = parsedFiles.values.isNotEmpty() && parsedFiles.values.all { it.kind == "text" }
+            val summaryText = when {
+                isTextOnly && parsedFiles.size == 1 -> "Text message"
+                isTextOnly -> "${parsedFiles.size} text messages"
+                parsedFiles.size == 1 -> parsedFiles.values.first().name
+                else -> "${parsedFiles.size} files"
+            }
+            LocalDropNotifier.showAutoReceived(context, senderName, summaryText, isTextOnly)
+
+            sendJson(output, 200, "OK", JSONObject().put("token", token), keepAlive = keepAlive)
+            return true
+        }
+
+        val deferred = CompletableDeferred<Triple<Boolean, String?, Boolean>>()
+        pendingApprovals[requestId] = PendingApproval(requestId, sessionId, deferred)
+
         onIncomingRequest(
             mapOf(
                 "requestId" to requestId,
                 "sessionId" to sessionId,
                 "senderIp" to senderIp,
+                "autoAccepted" to false,
+                "trustedVerified" to trustedVerified,
                 "sender" to mapOf(
                     "id" to senderId,
                     "name" to senderName,
-                    "type" to LocalDropDiscovery.mapWireTypeToUi(wireType),
+                    "type" to uiSenderType,
                     "port" to senderPort,
                     "version" to LocalDropDiscovery.PROTOCOL_VERSION
                 ),
@@ -650,7 +718,7 @@ class LocalDropHttpServer(
             withTimeoutOrNull(60_000L) { deferred.await() }
         } ?: run {
             pendingApprovals.remove(requestId)
-            false to "Request timed out"
+            Triple(false, "Request timed out", false)
         }
 
         if (!decision.first) {
@@ -675,7 +743,17 @@ class LocalDropHttpServer(
         )
         onTransferActivityChanged()
 
-        sendJson(output, 200, "OK", JSONObject().put("token", token), keepAlive = keepAlive)
+        val responseJson = JSONObject().put("token", token)
+        if (decision.third) {
+            val issuedTrustToken = runCatching {
+                trustStore.trustIncomingDevice(senderId, senderName, uiSenderType, senderIp)
+            }.getOrNull()
+            if (!issuedTrustToken.isNullOrEmpty()) {
+                responseJson.put("trustToken", issuedTrustToken)
+            }
+        }
+
+        sendJson(output, 200, "OK", responseJson, keepAlive = keepAlive)
         return true
     }
 
@@ -1165,7 +1243,10 @@ class LocalDropHttpServer(
                 savedPath = null,
                 sha256 = sha256Hex,
                 savedUri = null,
-                textContent = decodedText
+                textContent = decodedText,
+                senderId = session.senderId,
+                senderName = session.senderName,
+                senderIp = session.senderIp
             )
 
             val body = JSONObject()
@@ -1716,7 +1797,10 @@ class LocalDropHttpServer(
         savedPath: String?,
         sha256: String?,
         savedUri: String? = null,
-        textContent: String? = null
+        textContent: String? = null,
+        senderId: String? = null,
+        senderName: String? = null,
+        senderIp: String? = null
     ) {
         onProgress(
             mapOf(
@@ -1734,7 +1818,10 @@ class LocalDropHttpServer(
                 "savedPath" to savedPath,
                 "savedUri" to savedUri,
                 "sha256" to sha256,
-                "textContent" to textContent
+                "textContent" to textContent,
+                "senderId" to senderId,
+                "senderName" to senderName,
+                "senderIp" to senderIp
             )
         )
     }

@@ -140,11 +140,30 @@ export const TransferRequestSchema = z.object({
 });
 export type TransferRequest = z.infer<typeof TransferRequestSchema>;
 
+export const AutoReceiveModeSchema = z.enum(['off', 'trusted', 'everyone']);
+export type AutoReceiveMode = z.infer<typeof AutoReceiveModeSchema>;
+
+export const TrustedDeviceEntrySchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(48),
+  type: DeviceTypeSchema,
+  ip: z.string().max(64).default(''),
+  pairedAtMs: z.number().nonnegative(),
+});
+export type TrustedDeviceEntry = z.infer<typeof TrustedDeviceEntrySchema>;
+
+export function shouldAutoReceive(mode: AutoReceiveMode, trustedVerified: boolean): boolean {
+  if (mode === 'everyone') return true;
+  if (mode === 'trusted') return trustedVerified === true;
+  return false;
+}
+
 export const TransferAcceptResponseSchema = z.object({
   sessionId: z.string().max(128).optional(),
   token: z.string().min(1).max(256),
   accepted: z.boolean().default(true),
   reason: z.string().max(240).optional(),
+  trustToken: z.string().min(16).max(256).optional(),
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
 

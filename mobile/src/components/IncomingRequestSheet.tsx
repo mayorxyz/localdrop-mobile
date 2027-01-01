@@ -1,9 +1,9 @@
-import React, { useMemo } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Check } from 'lucide-react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Modal, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { Check, ShieldCheck } from 'lucide-react-native';
 import { formatBytes, isTextTransferFile } from '../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
-import { fonts, radius, ThemeColors } from '../theme/tokens';
+import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
 import { useTheme } from '../theme/useTheme';
 import { DeviceIcon } from './DeviceIcon';
 
@@ -13,12 +13,19 @@ export function IncomingRequestSheet() {
   const incoming = useLocalDropStore((s) => s.incoming);
   const acceptIncoming = useLocalDropStore((s) => s.acceptIncoming);
   const declineIncoming = useLocalDropStore((s) => s.declineIncoming);
+  const [alwaysAccept, setAlwaysAccept] = useState(false);
+
+  const requestId = incoming?.requestId;
+  useEffect(() => {
+    setAlwaysAccept(false);
+  }, [requestId]);
 
   if (!incoming) return null;
 
   const isTextOnly =
     incoming.payload.files.length > 0 &&
     incoming.payload.files.every((file) => isTextTransferFile(file));
+  const isVerified = incoming.payload.trustedVerified === true;
 
   return (
     <Modal visible transparent animationType="slide" onRequestClose={() => void declineIncoming()}>
@@ -37,7 +44,15 @@ export function IncomingRequestSheet() {
               <Text style={styles.title} numberOfLines={1}>
                 {incoming.payload.sender.name}
               </Text>
-              <Text style={styles.ip}>{incoming.senderIp}</Text>
+              <View style={styles.metaRow}>
+                <Text style={styles.ip}>{incoming.senderIp}</Text>
+                {isVerified ? (
+                  <View style={styles.verifiedTag}>
+                    <ShieldCheck size={12} color={colors.ink} strokeWidth={2} />
+                    <Text style={styles.verifiedText}>Trusted</Text>
+                  </View>
+                ) : null}
+              </View>
             </View>
             <Text style={styles.total}>{formatBytes(incoming.payload.totalSize).full}</Text>
           </View>
@@ -53,6 +68,27 @@ export function IncomingRequestSheet() {
             ))}
           </ScrollView>
 
+          <Pressable
+            onPress={() => setAlwaysAccept((prev) => !prev)}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: alwaysAccept }}
+            accessibilityLabel="Always accept from this device"
+            style={styles.trustRow}
+          >
+            <View style={styles.flex1}>
+              <Text style={styles.trustTitle}>Always accept from this device</Text>
+              <Text style={styles.trustSub}>
+                Saves a secret pairing token so future files and text can auto-receive.
+              </Text>
+            </View>
+            <Switch
+              value={alwaysAccept}
+              onValueChange={setAlwaysAccept}
+              trackColor={{ false: colors.chipGrey, true: colors.accent }}
+              thumbColor={alwaysAccept ? colors.onAccent : colors.white}
+            />
+          </Pressable>
+
           <View style={styles.actions}>
             <Pressable
               onPress={() => void declineIncoming()}
@@ -62,7 +98,7 @@ export function IncomingRequestSheet() {
               <Text style={styles.declineText}>Decline</Text>
             </Pressable>
             <Pressable
-              onPress={() => void acceptIncoming()}
+              onPress={() => void acceptIncoming({ alwaysAccept })}
               accessibilityRole="button"
               style={styles.acceptBtn}
             >
@@ -93,7 +129,10 @@ const createStyles = (colors: ThemeColors) =>
     iconCircle: { width: 48, height: 48, borderRadius: radius.pill, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center' },
     kicker: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted },
     title: { fontFamily: fonts.medium, fontSize: 19, color: colors.ink },
+    metaRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 1 },
     ip: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
+    verifiedTag: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+    verifiedText: { fontFamily: fonts.medium, fontSize: 11, color: colors.ink },
     total: { fontFamily: fonts.medium, fontSize: 14, color: colors.ink, fontVariant: ['tabular-nums'] },
     list: { marginTop: 16, maxHeight: 190 },
     fileRow: {
@@ -109,7 +148,22 @@ const createStyles = (colors: ThemeColors) =>
     },
     fileName: { flex: 1, fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
     fileSize: { fontFamily: fonts.regular, fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums'] },
-    actions: { flexDirection: 'row', gap: 10, marginTop: 20 },
+    trustRow: {
+      marginTop: 12,
+      borderRadius: radius.inner,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      minHeight: TOUCH_TARGET_MIN,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+    },
+    trustTitle: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink },
+    trustSub: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, marginTop: 2, lineHeight: 15 },
+    actions: { flexDirection: 'row', gap: 10, marginTop: 18 },
     declineBtn: {
       flex: 1,
       minHeight: 52,

@@ -9,12 +9,15 @@ import { describe, it } from 'node:test';
 import {
   ANNOUNCE_INTERVAL_MS,
   APP_ID,
+  AutoReceiveModeSchema,
   buildLocalDropAnnouncement,
   buildLocalDropQrPayload,
   buildTransferBatches,
   chooseStreamBufferBytes,
   classifyFileCategory,
   createProgressThrottle,
+  shouldAutoReceive,
+  TrustedDeviceEntrySchema,
   DeviceInfoSchema,
   DeviceNameSchema,
   DISCOVERY_PORT,
@@ -187,6 +190,40 @@ describe('localdrop protocol constants and schemas', () => {
       }).success,
       false
     );
+  });
+
+  it('validates Auto-receive modes, trusted device entries, and optional pairing trustToken', () => {
+    assert.equal(AutoReceiveModeSchema.safeParse('off').success, true);
+    assert.equal(AutoReceiveModeSchema.safeParse('trusted').success, true);
+    assert.equal(AutoReceiveModeSchema.safeParse('everyone').success, true);
+    assert.equal(AutoReceiveModeSchema.safeParse('invalid').success, false);
+
+    assert.equal(shouldAutoReceive('off', false), false);
+    assert.equal(shouldAutoReceive('off', true), false);
+    assert.equal(shouldAutoReceive('trusted', false), false);
+    assert.equal(shouldAutoReceive('trusted', true), true);
+    assert.equal(shouldAutoReceive('everyone', false), true);
+    assert.equal(shouldAutoReceive('everyone', true), true);
+
+    assert.equal(
+      TrustedDeviceEntrySchema.safeParse({
+        id: 'peer-uuid-1',
+        name: 'Office Laptop',
+        type: 'laptop',
+        ip: '192.168.1.42',
+        pairedAtMs: Date.now(),
+      }).success,
+      true
+    );
+
+    const pairedAcc = TransferAcceptResponseSchema.safeParse({
+      token: 'sess_tok_123',
+      trustToken: 'a'.repeat(64),
+    });
+    assert.equal(pairedAcc.success, true);
+    if (pairedAcc.success) {
+      assert.equal(pairedAcc.data.trustToken, 'a'.repeat(64));
+    }
   });
 
   it('keeps UI-level schemas, sanitizers, formatters, and streaming helpers intact', () => {
