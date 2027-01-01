@@ -1541,6 +1541,8 @@ export default function SendScreen() {
             )}
           </View>
         </View>
+      </View>
+    </Modal>
       {/* Sort selection modal */}
       <Modal
         visible={sortModalKind !== null}
