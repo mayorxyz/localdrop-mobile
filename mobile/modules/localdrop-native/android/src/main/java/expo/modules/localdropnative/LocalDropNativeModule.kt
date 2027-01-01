@@ -331,6 +331,9 @@ class LocalDropNativeModule : Module() {
         )
 
         AsyncFunction("getPendingSharedIntent") {
+            if (cachedAppContext == null) {
+                appContext.reactContext?.applicationContext?.let { cachedAppContext = it }
+            }
             val intent = consumePendingSharedIntent()
             if (intent != null) {
                 parseSharedIntent(intent)

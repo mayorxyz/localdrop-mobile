@@ -11,6 +11,7 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  ViewToken,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
@@ -80,11 +81,24 @@ const TABS: Array<{ id: SendTab; label: string }> = [
 ];
 
 const MEDIA_TABS: MediaPermissionKind[] = ['images', 'videos', 'audio'];
+const MEDIA_PAGE_SIZE = 90;
 const GRID_GAP = 6;
 const GRID_PADDING = 16;
 const GRID_COLS = 3;
+const THUMB_BUFFER_BEFORE = 9;
+const THUMB_BUFFER_AFTER = 12;
+const THUMB_WORKER_CONCURRENCY = 3;
+const MEDIA_VIEW_PREF_FILE = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}localdrop-media-view.json`
+  : null;
 
 type MediaSortMode = 'newest' | 'oldest' | 'nameAsc' | 'nameDesc' | 'largest' | 'smallest';
+type MediaViewModeMap = Record<'images' | 'videos', 'grid' | 'list'>;
+
+const DEFAULT_MEDIA_VIEW_MODE: MediaViewModeMap = {
+  images: 'grid',
+  videos: 'grid',
+};
 
 const SORT_OPTIONS: Array<{ id: MediaSortMode; label: string }> = [
   { id: 'newest', label: 'Newest first' },
@@ -144,7 +158,7 @@ interface MediaGridTileProps {
   size: number;
   selected: boolean;
   thumbnailUri?: string;
-  onPress: () => void;
+  onToggle: (item: NativeMediaItem) => void;
   colors: ThemeColors;
   styles: ReturnType<typeof createStyles>;
 }
@@ -155,14 +169,14 @@ const MediaGridTile = React.memo(function MediaGridTile({
   size,
   selected,
   thumbnailUri,
-  onPress,
+  onToggle,
   colors,
   styles,
 }: MediaGridTileProps) {
   const durationLabel = kind === 'videos' ? formatDuration(item.durationMs) : '';
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => onToggle(item)}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: selected }}
       accessibilityLabel={item.fileName}
@@ -205,7 +219,7 @@ interface MediaListItemProps {
   kind: 'images' | 'videos';
   selected: boolean;
   thumbnailUri?: string;
-  onPress: () => void;
+  onToggle: (item: NativeMediaItem) => void;
   colors: ThemeColors;
   styles: ReturnType<typeof createStyles>;
 }
@@ -215,18 +229,18 @@ const MediaListItem = React.memo(function MediaListItem({
   kind,
   selected,
   thumbnailUri,
-  onPress,
+  onToggle,
   colors,
   styles,
 }: MediaListItemProps) {
   const durationLabel = kind === 'videos' ? formatDuration(item.durationMs) : '';
   const dateLabel = formatDate(item.dateModifiedMs);
   const sizeLabel = formatBytes(item.size).full;
-  const metaParts = [dateLabel, durationLabel, sizeLabel].filter(Boolean);
+  const metaParts = [sizeLabel, dateLabel, durationLabel].filter(Boolean);
 
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => onToggle(item)}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: selected }}
       accessibilityLabel={item.fileName}
@@ -254,7 +268,7 @@ const MediaListItem = React.memo(function MediaListItem({
         <Text style={styles.rowTitle} numberOfLines={2}>
           {item.fileName}
         </Text>
-        <Text style={styles.rowMeta} numberOfLines={1}>
+        <Text style={styles.rowMeta} numberOfLines={2}>
           {metaParts.join(' · ')}
         </Text>
       </View>
@@ -294,10 +308,7 @@ export default function SendScreen() {
   } = useLocalDropStore();
 
   const [activeTab, setActiveTab] = useState<SendTab>('images');
-  const [mediaViewMode, setMediaViewMode] = useState<Record<'images' | 'videos', 'grid' | 'list'>>({
-    images: 'grid',
-    videos: 'grid',
-  });
+  const [mediaViewMode, setMediaViewMode] = useState<MediaViewModeMap>(DEFAULT_MEDIA_VIEW_MODE);
   const [mediaSortMode, setMediaSortMode] = useState<Record<'images' | 'videos', MediaSortMode>>({
     images: 'newest',
     videos: 'newest',
@@ -337,8 +348,58 @@ export default function SendScreen() {
     videos: false,
     audio: false,
   });
+  const [mediaLoadingMore, setMediaLoadingMore] = useState<Record<MediaPermissionKind, boolean>>({
+    images: false,
+    videos: false,
+    audio: false,
+  });
+  const [mediaHasMore, setMediaHasMore] = useState<Record<MediaPermissionKind, boolean>>({
+    images: true,
+    videos: true,
+    audio: true,
+  });
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
-  const requestedThumbsRef = useRef<Set<string>>(new Set());
+
+  const mediaNextOffsetRef = useRef<Record<MediaPermissionKind, number>>({
+    images: 0,
+    videos: 0,
+    audio: 0,
+  });
+  const mediaFetchingMoreRef = useRef<Record<MediaPermissionKind, boolean>>({
+    images: false,
+    videos: false,
+    audio: false,
+  });
+
+  const sortedImages = useMemo(
+    () => sortMediaItems(mediaItems.images, mediaSortMode.images),
+    [mediaItems.images, mediaSortMode.images]
+  );
+  const sortedVideos = useMemo(
+    () => sortMediaItems(mediaItems.videos, mediaSortMode.videos),
+    [mediaItems.videos, mediaSortMode.videos]
+  );
+
+  const activeTabRef = useRef<SendTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const sortedMediaRef = useRef<Record<'images' | 'videos', NativeMediaItem[]>>({
+    images: sortedImages,
+    videos: sortedVideos,
+  });
+  sortedMediaRef.current = { images: sortedImages, videos: sortedVideos };
+
+  const visibleRangeRef = useRef<Record<'images' | 'videos', { minIndex: number; maxIndex: number }>>({
+    images: { minIndex: 0, maxIndex: 23 },
+    videos: { minIndex: 0, maxIndex: 23 },
+  });
+  const thumbMapRef = useRef<Record<string, string>>({});
+  const failedThumbsRef = useRef<Set<string>>(new Set());
+  const thumbQueueRef = useRef<Array<{ uriString: string; kind: 'images' | 'videos' }>>([]);
+  const thumbInFlightRef = useRef<Map<string, { kind: 'images' | 'videos'; cancelled: boolean }>>(
+    new Map()
+  );
+  const activeThumbWorkersRef = useRef(0);
+  const thumbEpochRef = useRef(0);
 
   const onlinePeers = useMemo(() => peers.filter((p) => p.online), [peers]);
 
@@ -346,6 +407,191 @@ export default function SendScreen() {
     const inner = Math.max(240, windowWidth - GRID_PADDING * 2 - GRID_GAP * (GRID_COLS - 1));
     return Math.floor(inner / GRID_COLS);
   }, [windowWidth]);
+
+  // Restore saved Grid/List view choice per tab on mount.
+  useEffect(() => {
+    if (!MEDIA_VIEW_PREF_FILE) return;
+    let active = true;
+    void (async () => {
+      try {
+        const info = await FileSystem.getInfoAsync(MEDIA_VIEW_PREF_FILE);
+        if (!info.exists) return;
+        const raw = await FileSystem.readAsStringAsync(MEDIA_VIEW_PREF_FILE);
+        const parsed = JSON.parse(raw) as Partial<MediaViewModeMap>;
+        if (!active) return;
+        setMediaViewMode({
+          images: parsed.images === 'list' ? 'list' : 'grid',
+          videos: parsed.videos === 'list' ? 'list' : 'grid',
+        });
+      } catch {
+        // Ignore unreadable preference file and keep defaults.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const updateMediaViewMode = useCallback((kind: 'images' | 'videos', nextMode: 'grid' | 'list') => {
+    visibleRangeRef.current[kind] = { minIndex: 0, maxIndex: 23 };
+    setMediaViewMode((prev) => {
+      const updated = { ...prev, [kind]: nextMode };
+      if (MEDIA_VIEW_PREF_FILE) {
+        void FileSystem.writeAsStringAsync(MEDIA_VIEW_PREF_FILE, JSON.stringify(updated)).catch(
+          () => undefined
+        );
+      }
+      return updated;
+    });
+  }, []);
+
+  const cancelAllThumbnailLoads = useCallback(() => {
+    thumbEpochRef.current += 1;
+    thumbQueueRef.current = [];
+    for (const token of thumbInFlightRef.current.values()) {
+      token.cancelled = true;
+    }
+    thumbInFlightRef.current.clear();
+  }, []);
+
+  const scheduleVisibleThumbnails = useCallback((kind: 'images' | 'videos') => {
+    if (activeTabRef.current !== kind) return;
+    const items = sortedMediaRef.current[kind];
+    if (items.length === 0) {
+      thumbQueueRef.current = [];
+      for (const [uri, token] of thumbInFlightRef.current.entries()) {
+        if (token.kind === kind) {
+          token.cancelled = true;
+          thumbInFlightRef.current.delete(uri);
+        }
+      }
+      return;
+    }
+
+    const range = visibleRangeRef.current[kind];
+    const startIdx = Math.max(0, range.minIndex - THUMB_BUFFER_BEFORE);
+    const endIdx = Math.min(items.length - 1, range.maxIndex + THUMB_BUFFER_AFTER);
+
+    const nearScreenUris = new Set<string>();
+    const orderedCandidates: string[] = [];
+
+    // Prioritize visible items first, then look-ahead below, then look-behind above.
+    const visStart = Math.max(startIdx, Math.min(range.minIndex, items.length - 1));
+    const visEnd = Math.min(endIdx, Math.max(visStart, range.maxIndex));
+    for (let i = visStart; i <= visEnd; i++) {
+      const uri = items[i].uriString;
+      if (nearScreenUris.add(uri)) orderedCandidates.push(uri);
+    }
+    for (let i = visEnd + 1; i <= endIdx; i++) {
+      const uri = items[i].uriString;
+      if (nearScreenUris.add(uri)) orderedCandidates.push(uri);
+    }
+    for (let i = visStart - 1; i >= startIdx; i--) {
+      const uri = items[i].uriString;
+      if (nearScreenUris.add(uri)) orderedCandidates.push(uri);
+    }
+
+    // Cancel any queued or in-flight thumbnail loads that have scrolled off-screen.
+    thumbQueueRef.current = thumbQueueRef.current.filter(
+      (entry) => entry.kind === kind && nearScreenUris.has(entry.uriString)
+    );
+    for (const [uri, token] of thumbInFlightRef.current.entries()) {
+      if (token.kind !== kind || !nearScreenUris.has(uri)) {
+        token.cancelled = true;
+        thumbInFlightRef.current.delete(uri);
+      }
+    }
+
+    const queuedSet = new Set(thumbQueueRef.current.map((e) => e.uriString));
+    for (const uriString of orderedCandidates) {
+      if (
+        thumbMapRef.current[uriString] ||
+        failedThumbsRef.current.has(uriString) ||
+        thumbInFlightRef.current.has(uriString) ||
+        queuedSet.has(uriString)
+      ) {
+        continue;
+      }
+      thumbQueueRef.current.push({ uriString, kind });
+      queuedSet.add(uriString);
+    }
+
+    const runWorker = async () => {
+      activeThumbWorkersRef.current += 1;
+      try {
+        while (thumbQueueRef.current.length > 0) {
+          const next = thumbQueueRef.current.shift();
+          if (!next) continue;
+          if (activeTabRef.current !== next.kind) continue;
+          if (thumbMapRef.current[next.uriString] || thumbInFlightRef.current.has(next.uriString)) {
+            continue;
+          }
+
+          const epoch = thumbEpochRef.current;
+          const token = { kind: next.kind, cancelled: false };
+          thumbInFlightRef.current.set(next.uriString, token);
+
+          const resolvedUri = await getNativeMediaThumbnail(next.uriString, next.kind);
+
+          if (thumbInFlightRef.current.get(next.uriString) === token) {
+            thumbInFlightRef.current.delete(next.uriString);
+          }
+
+          if (token.cancelled || epoch !== thumbEpochRef.current) {
+            continue;
+          }
+
+          if (resolvedUri) {
+            thumbMapRef.current[next.uriString] = resolvedUri;
+            setThumbMap((prev) =>
+              prev[next.uriString] === resolvedUri
+                ? prev
+                : { ...prev, [next.uriString]: resolvedUri }
+            );
+          } else {
+            failedThumbsRef.current.add(next.uriString);
+          }
+        }
+      } finally {
+        activeThumbWorkersRef.current = Math.max(0, activeThumbWorkersRef.current - 1);
+      }
+    };
+
+    const neededWorkers = Math.min(
+      THUMB_WORKER_CONCURRENCY - activeThumbWorkersRef.current,
+      thumbQueueRef.current.length
+    );
+    for (let i = 0; i < neededWorkers; i++) {
+      void runWorker();
+    }
+  }, []);
+
+  const scheduleRef = useRef(scheduleVisibleThumbnails);
+  scheduleRef.current = scheduleVisibleThumbnails;
+
+  const mediaViewabilityConfigRef = useRef({
+    itemVisiblePercentThreshold: 1,
+    minimumViewTime: 0,
+  });
+
+  const makeViewableHandler = (kind: 'images' | 'videos') =>
+    ({ viewableItems }: { viewableItems: ViewToken[] }) => {
+      let minIdx = Number.POSITIVE_INFINITY;
+      let maxIdx = -1;
+      for (const token of viewableItems) {
+        if (typeof token.index === 'number' && token.index >= 0) {
+          if (token.index < minIdx) minIdx = token.index;
+          if (token.index > maxIdx) maxIdx = token.index;
+        }
+      }
+      if (maxIdx >= 0 && Number.isFinite(minIdx)) {
+        visibleRangeRef.current[kind] = { minIndex: minIdx, maxIndex: maxIdx };
+        scheduleRef.current(kind);
+      }
+    };
+
+  const onViewableImagesChangedRef = useRef(makeViewableHandler('images'));
+  const onViewableVideosChangedRef = useRef(makeViewableHandler('videos'));
 
   useEffect(() => {
     if (!sharedIntentPickerPending) return;
@@ -384,10 +630,21 @@ export default function SendScreen() {
       }
       if (mediaLoaded[kind] && !force) return;
 
+      if (force) {
+        mediaNextOffsetRef.current[kind] = 0;
+        mediaFetchingMoreRef.current[kind] = false;
+        failedThumbsRef.current.clear();
+        if (kind === 'images' || kind === 'videos') {
+          visibleRangeRef.current[kind] = { minIndex: 0, maxIndex: 23 };
+        }
+      }
+
       setMediaLoading((prev) => ({ ...prev, [kind]: true }));
       try {
-        const items = await queryNativeMedia(kind, 240, 0);
+        const items = await queryNativeMedia(kind, MEDIA_PAGE_SIZE, 0);
+        mediaNextOffsetRef.current[kind] = items.length;
         setMediaItems((prev) => ({ ...prev, [kind]: items }));
+        setMediaHasMore((prev) => ({ ...prev, [kind]: items.length >= MEDIA_PAGE_SIZE }));
         setMediaLoaded((prev) => ({ ...prev, [kind]: true }));
       } catch (e) {
         setError(e instanceof Error ? e.message : `Could not load ${kind}.`);
@@ -396,6 +653,44 @@ export default function SendScreen() {
       }
     },
     [mediaLoaded]
+  );
+
+  const loadMoreMedia = useCallback(
+    async (kind: MediaPermissionKind) => {
+      const perm = mediaPerm[kind];
+      if (
+        !perm?.granted ||
+        mediaLoading[kind] ||
+        mediaLoadingMore[kind] ||
+        !mediaHasMore[kind] ||
+        mediaFetchingMoreRef.current[kind]
+      ) {
+        return;
+      }
+
+      const offset = mediaNextOffsetRef.current[kind];
+      mediaFetchingMoreRef.current[kind] = true;
+      setMediaLoadingMore((prev) => ({ ...prev, [kind]: true }));
+      try {
+        const page = await queryNativeMedia(kind, MEDIA_PAGE_SIZE, offset);
+        mediaNextOffsetRef.current[kind] = offset + page.length;
+        setMediaHasMore((prev) => ({ ...prev, [kind]: page.length >= MEDIA_PAGE_SIZE }));
+        if (page.length > 0) {
+          setMediaItems((prev) => {
+            const existing = prev[kind];
+            const seen = new Set(existing.map((it) => it.id));
+            const appended = page.filter((it) => !seen.has(it.id));
+            return appended.length > 0 ? { ...prev, [kind]: [...existing, ...appended] } : prev;
+          });
+        }
+      } catch {
+        // Keep currently loaded pages usable if trailing page fails.
+      } finally {
+        mediaFetchingMoreRef.current[kind] = false;
+        setMediaLoadingMore((prev) => ({ ...prev, [kind]: false }));
+      }
+    },
+    [mediaHasMore, mediaLoading, mediaLoadingMore, mediaPerm]
   );
 
   // Lazy-load active tab content and request only the permission needed for that tab.
@@ -415,41 +710,24 @@ export default function SendScreen() {
     }
   }, [activeTab, appsLoaded, loadApps, loadMedia, mediaLoaded, mediaPerm]);
 
-  // Lazily fetch thumbnails for images/videos in small batches so scrolling stays smooth.
+  // Schedule near-screen cached thumbnails and cancel off-screen loads on tab/sort/view changes.
   useEffect(() => {
-    if (activeTab !== 'images' && activeTab !== 'videos') return;
-    const kind = activeTab;
-    const items = mediaItems[kind];
-    if (items.length === 0) return;
+    if (activeTab !== 'images' && activeTab !== 'videos') {
+      cancelAllThumbnailLoads();
+      return;
+    }
+    scheduleVisibleThumbnails(activeTab);
+  }, [
+    activeTab,
+    mediaViewMode,
+    mediaSortMode,
+    sortedImages,
+    sortedVideos,
+    cancelAllThumbnailLoads,
+    scheduleVisibleThumbnails,
+  ]);
 
-    let cancelled = false;
-    const fetchQueue = items
-      .filter((item) => !requestedThumbsRef.current.has(item.uriString))
-      .slice(0, 60);
-    if (fetchQueue.length === 0) return;
-
-    fetchQueue.forEach((item) => requestedThumbsRef.current.add(item.uriString));
-
-    const runWorkers = async () => {
-      const queue = [...fetchQueue];
-      const worker = async () => {
-        while (queue.length > 0 && !cancelled) {
-          const next = queue.shift();
-          if (!next) continue;
-          const uri = await getNativeMediaThumbnail(next.uriString, kind);
-          if (uri && !cancelled) {
-            setThumbMap((prev) => (prev[next.uriString] ? prev : { ...prev, [next.uriString]: uri }));
-          }
-        }
-      };
-      await Promise.all([worker(), worker(), worker()]);
-    };
-
-    void runWorkers();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, mediaItems]);
+  useEffect(() => () => cancelAllThumbnailLoads(), [cancelAllThumbnailLoads]);
 
   const filteredApps = useMemo(() => {
     const q = appsSearch.trim().toLowerCase();
@@ -875,9 +1153,10 @@ export default function SendScreen() {
 
     const viewMode = mediaViewMode[kind];
     const sortMode = mediaSortMode[kind];
-    const rawItems = mediaItems[kind];
-    const sortedItems = useMemo(() => sortMediaItems(rawItems, sortMode), [rawItems, sortMode]);
+    const sortedItems = kind === 'images' ? sortedImages : sortedVideos;
     const currentSortLabel = SORT_OPTIONS.find((o) => o.id === sortMode)?.label ?? 'Newest first';
+    const viewableHandler =
+      kind === 'images' ? onViewableImagesChangedRef.current : onViewableVideosChangedRef.current;
 
     const renderEmpty = () => (
       <View style={styles.emptyCard}>
@@ -900,6 +1179,13 @@ export default function SendScreen() {
       </View>
     );
 
+    const renderFooter = () =>
+      mediaLoadingMore[kind] ? (
+        <View style={styles.footerLoader}>
+          <ActivityIndicator size="small" color={colors.ink} />
+        </View>
+      ) : null;
+
     return (
       <View style={styles.tabFill}>
         <View style={styles.mediaControlBar}>
@@ -916,7 +1202,7 @@ export default function SendScreen() {
           </View>
           <View style={styles.mediaViewToggle}>
             <Pressable
-              onPress={() => setMediaViewMode((prev) => ({ ...prev, [kind]: 'grid' }))}
+              onPress={() => updateMediaViewMode(kind, 'grid')}
               style={[styles.toggleBtn, viewMode === 'grid' && styles.toggleBtnActive]}
               accessibilityRole="button"
               accessibilityLabel="Grid view"
@@ -924,7 +1210,7 @@ export default function SendScreen() {
               <LayoutGrid size={16} color={viewMode === 'grid' ? colors.onInk : colors.ink} strokeWidth={1.5} />
             </Pressable>
             <Pressable
-              onPress={() => setMediaViewMode((prev) => ({ ...prev, [kind]: 'list' }))}
+              onPress={() => updateMediaViewMode(kind, 'list')}
               style={[styles.toggleBtn, viewMode === 'list' && styles.toggleBtnActive]}
               accessibilityRole="button"
               accessibilityLabel="List view"
@@ -957,8 +1243,14 @@ export default function SendScreen() {
             contentContainerStyle={styles.gridContent}
             columnWrapperStyle={styles.gridRow}
             initialNumToRender={18}
-            maxToRenderPerBatch={18}
-            windowSize={7}
+            maxToRenderPerBatch={12}
+            windowSize={5}
+            removeClippedSubviews
+            viewabilityConfig={mediaViewabilityConfigRef.current}
+            onViewableItemsChanged={viewableHandler}
+            onEndReached={() => void loadMoreMedia(kind)}
+            onEndReachedThreshold={0.6}
+            ListFooterComponent={renderFooter}
             ListEmptyComponent={renderEmpty()}
             renderItem={({ item }) => (
               <MediaGridTile
@@ -967,7 +1259,7 @@ export default function SendScreen() {
                 size={tileSize}
                 selected={selectedUriSet.has(item.uriString)}
                 thumbnailUri={thumbMap[item.uriString]}
-                onPress={() => handleToggleMediaItem(item)}
+                onToggle={handleToggleMediaItem}
                 colors={colors}
                 styles={styles}
               />
@@ -979,9 +1271,15 @@ export default function SendScreen() {
             data={sortedItems}
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.listContent}
-            initialNumToRender={20}
-            maxToRenderPerBatch={20}
-            windowSize={7}
+            initialNumToRender={16}
+            maxToRenderPerBatch={12}
+            windowSize={5}
+            removeClippedSubviews
+            viewabilityConfig={mediaViewabilityConfigRef.current}
+            onViewableItemsChanged={viewableHandler}
+            onEndReached={() => void loadMoreMedia(kind)}
+            onEndReachedThreshold={0.6}
+            ListFooterComponent={renderFooter}
             ListEmptyComponent={renderEmpty()}
             renderItem={({ item }) => (
               <MediaListItem
@@ -989,7 +1287,7 @@ export default function SendScreen() {
                 kind={kind}
                 selected={selectedUriSet.has(item.uriString)}
                 thumbnailUri={thumbMap[item.uriString]}
-                onPress={() => handleToggleMediaItem(item)}
+                onToggle={handleToggleMediaItem}
                 colors={colors}
                 styles={styles}
               />
@@ -1025,6 +1323,15 @@ export default function SendScreen() {
         initialNumToRender={20}
         maxToRenderPerBatch={20}
         windowSize={7}
+        onEndReached={() => void loadMoreMedia('audio')}
+        onEndReachedThreshold={0.6}
+        ListFooterComponent={
+          mediaLoadingMore.audio ? (
+            <View style={styles.footerLoader}>
+              <ActivityIndicator size="small" color={colors.ink} />
+            </View>
+          ) : null
+        }
         ListEmptyComponent={
           <View style={styles.emptyCard}>
             <Music size={22} color={colors.muted} strokeWidth={1.5} />
@@ -1541,6 +1848,7 @@ export default function SendScreen() {
                     key={opt.id}
                     onPress={() => {
                       if (sortModalKind) {
+                        visibleRangeRef.current[sortModalKind] = { minIndex: 0, maxIndex: 23 };
                         setMediaSortMode((prev) => ({ ...prev, [sortModalKind]: opt.id }));
                       }
                       setSortModalKind(null);
@@ -2233,5 +2541,10 @@ const createStyles = (colors: ThemeColors) =>
     },
     rowTitleActive: {
       fontFamily: fonts.medium,
+    },
+    footerLoader: {
+      paddingVertical: 16,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
   });

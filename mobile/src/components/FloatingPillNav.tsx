@@ -3,13 +3,23 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { ArrowLeftRight, ArrowUp, Radio, Settings, Wifi } from 'lucide-react-native';
-import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../theme/tokens';
+import { useLocalDropStore } from '../store/useLocalDropStore';
+import { fonts, radius, ThemeColors } from '../theme/tokens';
 import { useTheme } from '../theme/useTheme';
 
 export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
-  const { colors } = useTheme();
-  const styles = useMemo(() => createStyles(colors), [colors]);
+  const { colors, isDark } = useTheme();
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
+  const transfers = useLocalDropStore((s) => s.transfers);
+
+  const hasActiveTransfer = useMemo(
+    () =>
+      transfers.some(
+        (t) => t.status === 'sending' || t.status === 'receiving' || t.status === 'queued'
+      ),
+    [transfers]
+  );
 
   const items = [
     { name: 'index', label: 'Transfers', Icon: ArrowLeftRight },
@@ -41,24 +51,6 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
             }
           };
 
-          if (isSend) {
-            return (
-              <Pressable
-                key={item.name}
-                onPress={onPress}
-                accessibilityRole="tab"
-                accessibilityLabel="Send files"
-                accessibilityState={{ selected: isFocused }}
-                style={styles.sendBtn}
-              >
-                <Icon size={22} color={colors.onAccent} strokeWidth={1.75} />
-                <Text style={styles.sendLabel} allowFontScaling={false}>
-                  Send
-                </Text>
-              </Pressable>
-            );
-          }
-
           return (
             <Pressable
               key={item.name}
@@ -66,15 +58,44 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
               accessibilityRole="tab"
               accessibilityLabel={item.label}
               accessibilityState={{ selected: isFocused }}
-              style={[styles.tabBtn, isFocused && styles.tabBtnActive]}
+              style={({ pressed }) => [
+                styles.tabBtn,
+                pressed && styles.tabBtnPressed,
+              ]}
             >
-              <Icon
-                size={20}
-                color={isFocused ? colors.ink : colors.muted}
-                strokeWidth={isFocused ? 1.8 : 1.5}
-              />
+              {/* Active pill background for non-Send tabs */}
+              {!isSend && isFocused ? <View style={styles.activeBg} /> : null}
+
+              {/* Permanent lime-yellow highlight pill for Send */}
+              {isSend ? <View style={styles.sendBg} /> : null}
+
+              {/* Icon + active transfer dot */}
+              <View style={[styles.iconWrap, isFocused && styles.iconWrapActive]}>
+                <Icon
+                  size={20}
+                  color={
+                    isSend
+                      ? colors.onAccent
+                      : isFocused
+                      ? colors.ink
+                      : isDark
+                      ? colors.muted
+                      : '#777872'
+                  }
+                  strokeWidth={isFocused ? 2 : 1.6}
+                />
+                {item.name === 'index' && hasActiveTransfer ? (
+                  <View style={styles.activeDot} />
+                ) : null}
+              </View>
+
+              {/* Label */}
               <Text
-                style={[styles.tabLabel, isFocused && styles.tabLabelActive]}
+                style={[
+                  styles.tabLabel,
+                  isFocused ? styles.tabLabelActive : styles.tabLabelIdle,
+                  isSend && styles.sendLabelColor,
+                ]}
                 numberOfLines={1}
                 allowFontScaling={false}
               >
@@ -88,60 +109,98 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
   );
 }
 
-const createStyles = (colors: ThemeColors) =>
+const createStyles = (colors: ThemeColors, isDark: boolean) =>
   StyleSheet.create({
     wrap: {
-      paddingHorizontal: 12,
-      paddingTop: 8,
+      paddingHorizontal: 16,
+      paddingTop: 12,
       backgroundColor: colors.bg,
     },
     pill: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'space-between',
-      height: 64,
-      paddingHorizontal: 8,
+      alignSelf: 'center',
+      width: '100%',
+      maxWidth: 440,
+      height: 62,
+      paddingHorizontal: 6,
       borderRadius: radius.pill,
-      backgroundColor: colors.white,
+      backgroundColor: isDark ? colors.white : 'rgba(255, 255, 255, 0.95)',
       borderWidth: 1,
-      borderColor: colors.borderStrong,
+      borderColor: isDark ? colors.border : 'rgba(22, 22, 22, 0.08)',
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: isDark ? 0.25 : 0.08,
+      shadowRadius: 12,
+      elevation: 6,
     },
     tabBtn: {
       flex: 1,
-      minHeight: TOUCH_TARGET_MIN,
-      minWidth: TOUCH_TARGET_MIN,
+      height: 50,
       borderRadius: radius.pill,
       alignItems: 'center',
       justifyContent: 'center',
+      gap: 5,
+      position: 'relative',
     },
-    tabBtnActive: {
-      backgroundColor: colors.surface,
+    tabBtnPressed: {
+      transform: [{ scale: 0.94 }],
+    },
+    activeBg: {
+      position: 'absolute',
+      left: 4,
+      right: 4,
+      top: 0,
+      bottom: 0,
+      borderRadius: radius.pill,
+      backgroundColor: isDark ? colors.surface : '#F0F0EB',
+    },
+    sendBg: {
+      position: 'absolute',
+      left: 4,
+      right: 4,
+      top: 0,
+      bottom: 0,
+      borderRadius: radius.pill,
+      backgroundColor: colors.accent,
+    },
+    iconWrap: {
+      position: 'relative',
+      alignItems: 'center',
+      justifyContent: 'center',
+      zIndex: 1,
+    },
+    iconWrapActive: {
+      transform: [{ scale: 1.05 }],
+    },
+    activeDot: {
+      position: 'absolute',
+      right: -4,
+      top: -2,
+      width: 6,
+      height: 6,
+      borderRadius: 3,
+      backgroundColor: '#B9D52A',
+      borderWidth: 1.5,
+      borderColor: isDark ? colors.white : '#FFFFFF',
     },
     tabLabel: {
-      fontFamily: fonts.regular,
+      position: 'relative',
+      zIndex: 1,
       fontSize: 10,
-      color: colors.muted,
-      marginTop: 3,
+      lineHeight: 11,
+      letterSpacing: -0.2,
     },
     tabLabelActive: {
       fontFamily: fonts.medium,
+      fontWeight: '600',
       color: colors.ink,
     },
-    sendBtn: {
-      minWidth: 56,
-      minHeight: 52,
-      marginTop: -12,
-      borderRadius: radius.pill,
-      backgroundColor: colors.accent,
-      borderWidth: 1,
-      borderColor: colors.line,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    sendLabel: {
+    tabLabelIdle: {
       fontFamily: fonts.medium,
-      fontSize: 10,
+      color: isDark ? colors.muted : '#777872',
+    },
+    sendLabelColor: {
       color: colors.onAccent,
-      marginTop: 1,
     },
   });
