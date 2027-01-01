@@ -13,7 +13,6 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
-import app.localdrop.mobile.MainActivity
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -297,7 +296,9 @@ class LocalDropNativeModule : Module() {
 
         OnCreate {
             appContext.reactContext?.applicationContext?.let { cachedAppContext = it }
-            sharedIntentListener = { payload -> sendEvent("onSharedIntent", payload) }
+            sharedIntentListener = { payload ->
+                sendEvent("onSharedIntent", mapOf("items" to payload))
+            }
         }
 
         Events(
@@ -315,7 +316,7 @@ class LocalDropNativeModule : Module() {
         )
 
         AsyncFunction("getPendingSharedIntent") {
-            val intent = MainActivity.consumePendingSharedIntent()
+            val intent = consumePendingSharedIntent()
             if (intent != null) {
                 parseSharedIntent(intent)
             } else {
@@ -924,14 +925,22 @@ class LocalDropNativeModule : Module() {
     }
 
     companion object {
+        @Volatile
         private var sharedIntentListener: ((List<Map<String, Any?>>) -> Unit)? = null
 
+        @Volatile
+        private var pendingSharedIntent: Intent? = null
+
         fun notifySharedIntent(intent: Intent) {
+            pendingSharedIntent = intent
             val parsed = parseSharedIntent(intent)
             if (parsed.isNotEmpty()) {
                 sharedIntentListener?.invoke(parsed)
             }
         }
+
+        private fun consumePendingSharedIntent(): Intent? =
+            pendingSharedIntent.also { pendingSharedIntent = null }
 
         private fun parseSharedIntent(intent: Intent): List<Map<String, Any?>> {
             val action = intent.action ?: return emptyList()

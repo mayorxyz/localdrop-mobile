@@ -29,7 +29,6 @@ class MainActivity : ReactActivity() {
 
   private fun handleSharedIntent(intent: Intent) {
     if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
-      pendingSharedIntent = intent
       expo.modules.localdropnative.LocalDropNativeModule.notifySharedIntent(intent)
     }
   }
@@ -74,12 +73,4 @@ class MainActivity : ReactActivity() {
       super.invokeDefaultOnBackPressed()
   }
 
-  companion object {
-    @Volatile
-    private var pendingSharedIntent: Intent? = null
-
-    @JvmStatic
-    fun consumePendingSharedIntent(): Intent? =
-      pendingSharedIntent.also { pendingSharedIntent = null }
-  }
 }

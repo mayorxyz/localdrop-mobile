@@ -171,7 +171,7 @@ type LocalDropEvents = {
   onIncomingStreamRequest: (event: NativeIncomingStreamRequest) => void;
   onStreamState: (event: NativeStreamState) => void;
   onStreamStopped: (event: NativeStreamStoppedPayload) => void;
-  onSharedIntent: (event: NativeSharedFileItem[]) => void;
+  onSharedIntent: (event: { items: NativeSharedFileItem[] }) => void;
 };
 
 declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
@@ -359,7 +359,8 @@ export const LocalDropNativeBridge = {
 
   addSharedIntentListener: (
     listener: (event: NativeSharedFileItem[]) => void
-  ): EventSubscription => LocalDropNative.addListener('onSharedIntent', listener),
+  ): EventSubscription =>
+    LocalDropNative.addListener('onSharedIntent', (event) => listener(event.items)),
 
   getPendingSharedIntent: (): Promise<NativeSharedFileItem[]> =>
     LocalDropNative.getPendingSharedIntent(),
