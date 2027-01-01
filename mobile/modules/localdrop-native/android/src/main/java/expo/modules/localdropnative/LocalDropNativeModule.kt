@@ -13,6 +13,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import app.localdrop.mobile.MainActivity
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -294,6 +295,11 @@ class LocalDropNativeModule : Module() {
     override fun definition() = ModuleDefinition {
         Name("LocalDropNative")
 
+        OnCreate {
+            appContext.reactContext?.applicationContext?.let { cachedAppContext = it }
+            sharedIntentListener = { payload -> sendEvent("onSharedIntent", payload) }
+        }
+
         Events(
             "onIncomingRequest",
             "onTransferProgress",
@@ -309,8 +315,7 @@ class LocalDropNativeModule : Module() {
         )
 
         AsyncFunction("getPendingSharedIntent") {
-            val intent = app.localdrop.mobile.MainActivity.pendingSharedIntent
-            app.localdrop.mobile.MainActivity.pendingSharedIntent = null
+            val intent = MainActivity.consumePendingSharedIntent()
             if (intent != null) {
                 parseSharedIntent(intent)
             } else {

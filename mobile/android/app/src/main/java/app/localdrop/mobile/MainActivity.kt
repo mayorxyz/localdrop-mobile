@@ -2,6 +2,7 @@ package app.localdrop.mobile
 
 import android.os.Build
 import android.os.Bundle
+import android.content.Intent
 
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
@@ -16,7 +17,21 @@ class MainActivity : ReactActivity() {
     // coloring the background, status bar, and navigation bar.
     // This is required for expo-splash-screen.
     setTheme(R.style.AppTheme);
-    super.onCreate(null)
+    super.onCreate(savedInstanceState)
+    handleSharedIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleSharedIntent(intent)
+  }
+
+  private fun handleSharedIntent(intent: Intent) {
+    if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+      pendingSharedIntent = intent
+      expo.modules.localdropnative.LocalDropNativeModule.notifySharedIntent(intent)
+    }
   }
 
   /**
@@ -57,5 +72,14 @@ class MainActivity : ReactActivity() {
       // Use the default back button implementation on Android S
       // because it's doing more than [Activity.moveTaskToBack] in fact.
       super.invokeDefaultOnBackPressed()
+  }
+
+  companion object {
+    @Volatile
+    private var pendingSharedIntent: Intent? = null
+
+    @JvmStatic
+    fun consumePendingSharedIntent(): Intent? =
+      pendingSharedIntent.also { pendingSharedIntent = null }
   }
 }
