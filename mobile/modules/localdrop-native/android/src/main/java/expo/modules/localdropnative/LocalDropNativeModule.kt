@@ -468,7 +468,7 @@ class LocalDropNativeModule : Module() {
             discovery?.stop()
         }
 
-        AsyncFunction("restartDiscovery").Coroutine {
+        AsyncFunction("restartDiscovery").Coroutine<Map<String, Any?>> {
             withContext(Dispatchers.IO) {
                 discoveryDesiredActive = true
                 registerNetworkMonitors()
@@ -641,7 +641,7 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("getInstalledApps").Coroutine {
+        AsyncFunction("getInstalledApps").Coroutine<List<Map<String, Any?>>> {
             withContext(Dispatchers.IO) {
                 ensureApps().listInstalledApps()
             }
