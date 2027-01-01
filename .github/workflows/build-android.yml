@@ -100,6 +100,15 @@ jobs:
           fi
           echo "Confirmed: release APK is signed with debug keystore (for testing only)."
 
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/mobile/android/app/debug.keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
       - name: Compile localdrop-native Kotlin module and build release APK
         working-directory: mobile/android
         env:
