@@ -17,12 +17,15 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 import {
   ArrowUp,
+  ArrowUpDown,
   Check,
   Copy,
   File as FileIcon,
   Folder,
   FolderOpen,
   Image as ImageIcon,
+  LayoutGrid,
+  List,
   MessageSquare,
   Music,
   RefreshCw,
@@ -82,6 +85,48 @@ const MEDIA_TABS: MediaPermissionKind[] = ['images', 'videos', 'audio'];
 const GRID_GAP = 6;
 const GRID_PADDING = 16;
 const GRID_COLS = 3;
+
+type MediaSortMode = 'newest' | 'oldest' | 'nameAsc' | 'nameDesc' | 'largest' | 'smallest';
+
+const SORT_OPTIONS: Array<{ id: MediaSortMode; label: string }> = [
+  { id: 'newest', label: 'Newest first' },
+  { id: 'oldest', label: 'Oldest first' },
+  { id: 'nameAsc', label: 'Name A–Z' },
+  { id: 'nameDesc', label: 'Name Z–A' },
+  { id: 'largest', label: 'Largest' },
+  { id: 'smallest', label: 'Smallest' },
+];
+
+function sortMediaItems(items: NativeMediaItem[], mode: MediaSortMode): NativeMediaItem[] {
+  const copy = [...items];
+  switch (mode) {
+    case 'newest':
+      return copy.sort((a, b) => b.dateModifiedMs - a.dateModifiedMs);
+    case 'oldest':
+      return copy.sort((a, b) => a.dateModifiedMs - b.dateModifiedMs);
+    case 'nameAsc':
+      return copy.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { sensitivity: 'accent', numeric: true }));
+    case 'nameDesc':
+      return copy.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { sensitivity: 'accent', numeric: true }) * -1);
+    case 'largest':
+      return copy.sort((a, b) => b.size - a.size);
+    case 'smallest':
+      return copy.sort((a, b) => a.size - b.size);
+    default:
+      return copy;
+  }
+}
+
+function formatDate(dateMs: number): string {
+  if (!dateMs || !Number.isFinite(dateMs)) return '';
+  const date = new Date(dateMs);
+  if (isNaN(date.getTime())) return '';
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
 
 function formatDuration(durationMs: number): string {
   if (!durationMs || !Number.isFinite(durationMs) || durationMs <= 0) return '';
@@ -157,6 +202,71 @@ const MediaGridTile = React.memo(function MediaGridTile({
   );
 });
 
+interface MediaListItemProps {
+  item: NativeMediaItem;
+  kind: 'images' | 'videos';
+  selected: boolean;
+  thumbnailUri?: string;
+  onPress: () => void;
+  colors: ThemeColors;
+  styles: ReturnType<typeof createStyles>;
+}
+
+const MediaListItem = React.memo(function MediaListItem({
+  item,
+  kind,
+  selected,
+  thumbnailUri,
+  onPress,
+  colors,
+  styles,
+}: MediaListItemProps) {
+  const durationLabel = kind === 'videos' ? formatDuration(item.durationMs) : '';
+  const dateLabel = formatDate(item.dateModifiedMs);
+  const sizeLabel = formatBytes(item.size).full;
+  const metaParts = [dateLabel, durationLabel, sizeLabel].filter(Boolean);
+
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: selected }}
+      accessibilityLabel={item.fileName}
+      style={[styles.listRow, selected && styles.listRowSelected]}
+    >
+      <View style={styles.mediaListThumbWrap}>
+        {thumbnailUri ? (
+          <Image source={{ uri: thumbnailUri }} style={styles.mediaListThumb} resizeMode="cover" />
+        ) : (
+          <View style={styles.gridFallback}>
+            {kind === 'videos' ? (
+              <Video size={18} color={colors.muted} strokeWidth={1.5} />
+            ) : (
+              <ImageIcon size={18} color={colors.muted} strokeWidth={1.5} />
+            )}
+          </View>
+        )}
+        {durationLabel && kind === 'videos' ? (
+          <View style={styles.durationBadgeSmall}>
+            <Text style={styles.durationTextSmall}>{durationLabel}</Text>
+          </View>
+        ) : null}
+      </View>
+      <View style={styles.flex1}>
+        <Text style={styles.rowTitle} numberOfLines={2}>
+          {item.fileName}
+        </Text>
+        <Text style={styles.rowMeta} numberOfLines={1}>
+          {metaParts.join(' · ')}
+        </Text>
+      </View>
+      <View style={[styles.checkCircle, selected && styles.checkCircleActive]}>
+        {selected ? <Check size={14} color={colors.onInk} strokeWidth={2.5} /> : null}
+      </View>
+    </Pressable>
+  );
+});
+
 export default function SendScreen() {
   const router = useRouter();
   const { width: windowWidth } = useWindowDimensions();
@@ -184,6 +294,15 @@ export default function SendScreen() {
   } = useLocalDropStore();
 
   const [activeTab, setActiveTab] = useState<SendTab>('images');
+  const [mediaViewMode, setMediaViewMode] = useState<Record<'images' | 'videos', 'grid' | 'list'>>({
+    images: 'grid',
+    videos: 'grid',
+  });
+  const [mediaSortMode, setMediaSortMode] = useState<Record<'images' | 'videos', MediaSortMode>>({
+    images: 'newest',
+    videos: 'newest',
+  });
+  const [sortModalKind, setSortModalKind] = useState<'images' | 'videos' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [pickerModalOpen, setPickerModalOpen] = useState(false);
@@ -761,7 +880,7 @@ export default function SendScreen() {
     );
   };
 
-  const renderMediaGridTab = (kind: 'images' | 'videos') => {
+  const renderMediaTab = (kind: 'images' | 'videos') => {
     const perm = mediaPerm[kind];
     if (!perm || mediaLoading[kind]) {
       return (
@@ -778,9 +897,67 @@ export default function SendScreen() {
       return <View style={styles.padded}>{renderPermissionCard(kind)}</View>;
     }
 
-    const items = mediaItems[kind];
+    const viewMode = mediaViewMode[kind];
+    const sortMode = mediaSortMode[kind];
+    const rawItems = mediaItems[kind];
+    const sortedItems = useMemo(() => sortMediaItems(rawItems, sortMode), [rawItems, sortMode]);
+    const currentSortLabel = SORT_OPTIONS.find((o) => o.id === sortMode)?.label ?? 'Newest first';
+
+    const renderEmpty = () => (
+      <View style={styles.emptyCard}>
+        {kind === 'videos' ? (
+          <Video size={22} color={colors.muted} strokeWidth={1.5} />
+        ) : (
+          <ImageIcon size={22} color={colors.muted} strokeWidth={1.5} />
+        )}
+        <Text style={styles.emptyTitle}>No {kind} found</Text>
+        <Text style={styles.emptyBody}>
+          Pull new {kind} onto this device or refresh to check again.
+        </Text>
+        <Pressable
+          onPress={() => void loadMedia(kind, false, true)}
+          style={styles.secondaryBtn}
+        >
+          <RefreshCw size={15} color={colors.ink} strokeWidth={1.5} />
+          <Text style={styles.secondaryBtnText}>Refresh</Text>
+        </Pressable>
+      </View>
+    );
+
     return (
       <View style={styles.tabFill}>
+        <View style={styles.mediaControlBar}>
+          <View style={styles.mediaControlLeft}>
+            <Pressable
+              onPress={() => setSortModalKind(kind)}
+              style={styles.mediaSortBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Sort options"
+            >
+              <ArrowUpDown size={14} color={colors.ink} strokeWidth={1.5} />
+              <Text style={styles.mediaSortText}>{currentSortLabel}</Text>
+            </Pressable>
+          </View>
+          <View style={styles.mediaViewToggle}>
+            <Pressable
+              onPress={() => setMediaViewMode((prev) => ({ ...prev, [kind]: 'grid' }))}
+              style={[styles.toggleBtn, viewMode === 'grid' && styles.toggleBtnActive]}
+              accessibilityRole="button"
+              accessibilityLabel="Grid view"
+            >
+              <LayoutGrid size={16} color={viewMode === 'grid' ? colors.onInk : colors.ink} strokeWidth={1.5} />
+            </Pressable>
+            <Pressable
+              onPress={() => setMediaViewMode((prev) => ({ ...prev, [kind]: 'list' }))}
+              style={[styles.toggleBtn, viewMode === 'list' && styles.toggleBtnActive]}
+              accessibilityRole="button"
+              accessibilityLabel="List view"
+            >
+              <List size={16} color={viewMode === 'list' ? colors.onInk : colors.ink} strokeWidth={1.5} />
+            </Pressable>
+          </View>
+        </View>
+
         {perm.limited ? (
           <View style={styles.limitedBanner}>
             <Text style={styles.limitedText} numberOfLines={2}>
@@ -795,49 +972,54 @@ export default function SendScreen() {
           </View>
         ) : null}
 
-        <FlatList
-          key={kind}
-          data={items}
-          numColumns={GRID_COLS}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={styles.gridContent}
-          columnWrapperStyle={styles.gridRow}
-          initialNumToRender={18}
-          maxToRenderPerBatch={18}
-          windowSize={7}
-          ListEmptyComponent={
-            <View style={styles.emptyCard}>
-              {kind === 'videos' ? (
-                <Video size={22} color={colors.muted} strokeWidth={1.5} />
-              ) : (
-                <ImageIcon size={22} color={colors.muted} strokeWidth={1.5} />
-              )}
-              <Text style={styles.emptyTitle}>No {kind} found</Text>
-              <Text style={styles.emptyBody}>
-                Pull new {kind} onto this device or refresh to check again.
-              </Text>
-              <Pressable
-                onPress={() => void loadMedia(kind, false, true)}
-                style={styles.secondaryBtn}
-              >
-                <RefreshCw size={15} color={colors.ink} strokeWidth={1.5} />
-                <Text style={styles.secondaryBtnText}>Refresh</Text>
-              </Pressable>
-            </View>
-          }
-          renderItem={({ item }) => (
-            <MediaGridTile
-              item={item}
-              kind={kind}
-              size={tileSize}
-              selected={selectedUriSet.has(item.uriString)}
-              thumbnailUri={thumbMap[item.uriString]}
-              onPress={() => handleToggleMediaItem(item)}
-              colors={colors}
-              styles={styles}
-            />
-          )}
-        />
+        {viewMode === 'grid' ? (
+          <FlatList
+            key={`${kind}_grid`}
+            data={sortedItems}
+            numColumns={GRID_COLS}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={styles.gridContent}
+            columnWrapperStyle={styles.gridRow}
+            initialNumToRender={18}
+            maxToRenderPerBatch={18}
+            windowSize={7}
+            ListEmptyComponent={renderEmpty()}
+            renderItem={({ item }) => (
+              <MediaGridTile
+                item={item}
+                kind={kind}
+                size={tileSize}
+                selected={selectedUriSet.has(item.uriString)}
+                thumbnailUri={thumbMap[item.uriString]}
+                onPress={() => handleToggleMediaItem(item)}
+                colors={colors}
+                styles={styles}
+              />
+            )}
+          />
+        ) : (
+          <FlatList
+            key={`${kind}_list`}
+            data={sortedItems}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={styles.listContent}
+            initialNumToRender={20}
+            maxToRenderPerBatch={20}
+            windowSize={7}
+            ListEmptyComponent={renderEmpty()}
+            renderItem={({ item }) => (
+              <MediaListItem
+                item={item}
+                kind={kind}
+                selected={selectedUriSet.has(item.uriString)}
+                thumbnailUri={thumbMap[item.uriString]}
+                onPress={() => handleToggleMediaItem(item)}
+                colors={colors}
+                styles={styles}
+              />
+            )}
+          />
+        )}
       </View>
     );
   };
@@ -1252,8 +1434,8 @@ export default function SendScreen() {
       {/* Active tab panel */}
       <View style={styles.body}>
         {activeTab === 'apps' && renderAppsTab()}
-        {activeTab === 'images' && renderMediaGridTab('images')}
-        {activeTab === 'videos' && renderMediaGridTab('videos')}
+        {activeTab === 'images' && renderMediaTab('images')}
+        {activeTab === 'videos' && renderMediaTab('videos')}
         {activeTab === 'audio' && renderAudioTab()}
         {activeTab === 'files' && renderFilesTab()}
         {activeTab === 'folders' && renderFoldersTab()}
@@ -1357,6 +1539,45 @@ export default function SendScreen() {
                 ))}
               </ScrollView>
             )}
+          </View>
+        </View>
+      {/* Sort selection modal */}
+      <Modal
+        visible={sortModalKind !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSortModalKind(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Sort {sortModalKind}</Text>
+              <Pressable onPress={() => setSortModalKind(null)} hitSlop={8}>
+                <X size={20} color={colors.ink} strokeWidth={1.5} />
+              </Pressable>
+            </View>
+            <ScrollView style={styles.modalList}>
+              {SORT_OPTIONS.map((opt) => {
+                const active = sortModalKind ? mediaSortMode[sortModalKind] === opt.id : false;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => {
+                      if (sortModalKind) {
+                        setMediaSortMode((prev) => ({ ...prev, [sortModalKind]: opt.id }));
+                      }
+                      setSortModalKind(null);
+                    }}
+                    style={[styles.peerOption, active && styles.peerOptionActive]}
+                  >
+                    <Text style={[styles.rowTitle, active && styles.rowTitleActive]}>
+                      {opt.label}
+                    </Text>
+                    {active ? <Check size={16} color={colors.ink} strokeWidth={2} /> : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -1954,5 +2175,86 @@ const createStyles = (colors: ThemeColors) =>
     },
     byteCounterError: {
       color: colors.error,
+    },
+    mediaControlBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 16,
+      paddingTop: 12,
+      paddingBottom: 6,
+    },
+    mediaControlLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+    },
+    mediaSortBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 38,
+      paddingHorizontal: 12,
+      borderRadius: radius.inner,
+      backgroundColor: colors.white,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    mediaSortText: {
+      fontFamily: fonts.medium,
+      fontSize: 13,
+      color: colors.ink,
+    },
+    mediaViewToggle: {
+      flexDirection: 'row',
+      backgroundColor: colors.surface,
+      borderRadius: radius.inner,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 2,
+      gap: 2,
+    },
+    toggleBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    toggleBtnActive: {
+      backgroundColor: colors.ink,
+    },
+    mediaListThumbWrap: {
+      width: 42,
+      height: 42,
+      borderRadius: 8,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+      overflow: 'hidden',
+    },
+    mediaListThumb: {
+      width: 42,
+      height: 42,
+    },
+    durationBadgeSmall: {
+      position: 'absolute',
+      right: 2,
+      bottom: 2,
+      paddingHorizontal: 4,
+      paddingVertical: 1,
+      borderRadius: 4,
+      backgroundColor: 'rgba(17, 17, 17, 0.75)',
+    },
+    durationTextSmall: {
+      fontFamily: fonts.medium,
+      fontSize: 8,
+      color: '#FFFFFF',
+      fontVariant: ['tabular-nums'],
+    },
+    peerOptionActive: {
+      backgroundColor: colors.surface,
+    },
+    rowTitleActive: {
+      fontFamily: fonts.semibold,
     },
   });
