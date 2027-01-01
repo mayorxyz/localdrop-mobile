@@ -54,9 +54,9 @@ jobs:
       - name: Root unit tests
         run: npx tsx --test tests/localdrop.test.ts
 
-      - name: Install mobile dependencies (no package-lock.json committed)
+      - name: Install mobile dependencies
         working-directory: mobile
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Mobile TypeScript check
         working-directory: mobile
