@@ -119,10 +119,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Rename release APK to LocalDrop.apk
+        working-directory: mobile/android
+        run: |
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          DEST_APK="app/build/outputs/apk/release/LocalDrop.apk"
+          if [ ! -s "$SRC_APK" ]; then
+            echo "::error::Expected release APK missing or empty at $SRC_APK"
+            exit 1
+          fi
+          mv -f "$SRC_APK" "$DEST_APK"
+          echo "Renamed $SRC_APK -> $DEST_APK"
+
       - name: Verify APK, embedded JS bundle, compiled Kotlin module, and debug signature
         working-directory: mobile/android
         run: |
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          APK_PATH="app/build/outputs/apk/release/LocalDrop.apk"
           if [ ! -s "$APK_PATH" ]; then
             echo "::error::Expected release APK missing or empty at $APK_PATH"
             exit 1
@@ -175,6 +187,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LocalDrop-Android
-          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          path: mobile/android/app/build/outputs/apk/release/LocalDrop.apk
           if-no-files-found: error
           retention-days: 30
