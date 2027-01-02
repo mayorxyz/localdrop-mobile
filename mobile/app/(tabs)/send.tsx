@@ -1541,8 +1541,7 @@ export default function SendScreen() {
             )}
           </View>
         </View>
-      </View>
-    </Modal>
+      </Modal>
       {/* Sort selection modal */}
       <Modal
         visible={sortModalKind !== null}
@@ -2257,6 +2256,6 @@ const createStyles = (colors: ThemeColors) =>
       backgroundColor: colors.surface,
     },
     rowTitleActive: {
-      fontFamily: fonts.semibold,
+      fontFamily: fonts.medium,
     },
   });
