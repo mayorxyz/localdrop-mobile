@@ -11,17 +11,28 @@ interface Props {
   failed?: boolean;
 }
 
-export function SpeedWaveChart({ samples, active, failed = false }: Props) {
+export const SpeedWaveChart = React.memo(function SpeedWaveChart({
+  samples,
+  active,
+  failed = false,
+}: Props) {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [width, setWidth] = useState(260);
+  const safeWidth = Number.isFinite(width) && width > 20 ? width : 260;
   const height = 74;
   const padTop = 18;
   const padBottom = 6;
 
   const safeSamples = useMemo(() => {
-    if (samples.length >= 2) return samples;
-    const val = samples[0]?.mbps ?? 0;
+    const cleaned = Array.isArray(samples)
+      ? samples.map((s) => ({
+          label: typeof s?.label === 'string' && s.label.length > 0 ? s.label : '0s',
+          mbps: typeof s?.mbps === 'number' && Number.isFinite(s.mbps) && s.mbps >= 0 ? s.mbps : 0,
+        }))
+      : [];
+    if (cleaned.length >= 2) return cleaned;
+    const val = cleaned[0]?.mbps ?? 0;
     return [
       { label: '0s', mbps: val },
       { label: 'Now', mbps: val },
@@ -30,7 +41,7 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
 
   const { linePath, areaPath, lastPt } = useMemo(() => {
     const maxVal = Math.max(50, ...safeSamples.map((s) => s.mbps)) * 1.12;
-    const usableW = Math.max(10, width - 8);
+    const usableW = Math.max(10, safeWidth - 8);
     const usableH = height - padTop - padBottom;
 
     const pts = safeSamples.map((s, idx) => ({
@@ -52,10 +63,13 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
       areaPath: `${d} L ${last.x.toFixed(1)} ${height} L ${pts[0].x.toFixed(1)} ${height} Z`,
       lastPt: last,
     };
-  }, [safeSamples, width]);
+  }, [safeSamples, safeWidth]);
 
   const onLayout = (e: LayoutChangeEvent) => {
-    setWidth(Math.max(120, Math.round(e.nativeEvent.layout.width)));
+    const measured = e.nativeEvent?.layout?.width;
+    if (typeof measured === 'number' && Number.isFinite(measured)) {
+      setWidth(Math.max(120, Math.round(measured)));
+    }
   };
 
   const fillColor = active ? colors.accent : failed ? colors.error : colors.chipGrey;
@@ -68,15 +82,15 @@ export function SpeedWaveChart({ samples, active, failed = false }: Props) {
         <Text style={styles.tooltipText}>{lastPt.mbps.toFixed(1)} MB/s</Text>
       </View>
 
-      <Svg width={width} height={height}>
-        <Line x1={0} y1={height - 6} x2={width} y2={height - 6} stroke={colors.line} strokeOpacity={0.22} strokeWidth={1} />
+      <Svg width={safeWidth} height={height}>
+        <Line x1={0} y1={height - 6} x2={safeWidth} y2={height - 6} stroke={colors.line} strokeOpacity={0.22} strokeWidth={1} />
         <Path d={areaPath} fill={fillColor} fillOpacity={fillOpacity} />
         <Path d={linePath} fill="none" stroke={strokeColor} strokeWidth={1.5} />
         <Circle cx={lastPt.x} cy={lastPt.y} r={4} fill={active ? colors.accent : colors.white} stroke={strokeColor} strokeWidth={1.5} />
       </Svg>
     </View>
   );
-}
+});
 
 const createStyles = (colors: ThemeColors) =>
   StyleSheet.create({

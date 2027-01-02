@@ -630,10 +630,28 @@ class LocalDropNativeModule : Module() {
             }
         }
 
-        AsyncFunction("requestTransfer").Coroutine { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>>, targetPeerId: String? ->
+        AsyncFunction("requestTransfer").Coroutine { ip: String, port: Int, sender: Map<String, Any?>, files: List<Map<String, Any?>>, targetPeerId: String?, targetPeerName: String?, targetPeerType: String?, folders: List<Map<String, Any?>>? ->
             withContext(Dispatchers.IO) {
-                ensureClient().requestTransfer(ip, port, sender, files, targetPeerId?.trim().orEmpty())
+                ensureClient().requestTransfer(
+                    ip = ip,
+                    port = port,
+                    sender = sender,
+                    files = files,
+                    targetPeerId = targetPeerId?.trim().orEmpty(),
+                    targetPeerName = targetPeerName?.trim().orEmpty(),
+                    targetPeerType = targetPeerType?.trim().orEmpty().ifEmpty { "phone" },
+                    folders = folders.orEmpty()
+                )
             }
+        }
+
+        AsyncFunction("getActiveTransfers") {
+            LocalDropTransferRegistry.snapshotList()
+        }
+
+        AsyncFunction("recordUiError") { source: String, message: String, stack: String? ->
+            LocalDropTransferRegistry.recordUiError(source, message, stack)
+            true
         }
 
         AsyncFunction("getUploadStatus").Coroutine { ip: String, port: Int, token: String, fileId: String ->

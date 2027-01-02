@@ -1,10 +1,10 @@
-import React, { useMemo } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useMemo } from 'react';
+import { FlatList, ListRenderItemInfo, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { FolderOpen, Smartphone } from 'lucide-react-native';
 import { TopSCurveHeader } from '../../src/components/TopSCurveHeader';
 import { TransferCard } from '../../src/components/TransferCard';
-import { formatSpeed } from '../../src/shared/protocol';
+import { formatSpeed, TransferRecord } from '../../src/shared/protocol';
 import { TimelineFilter, useLocalDropStore } from '../../src/store/useLocalDropStore';
 import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
 import { useTheme } from '../../src/theme/useTheme';
@@ -19,31 +19,75 @@ const FILTERS: Array<{ id: TimelineFilter; label: string }> = [
   { id: 'other', label: 'Other' },
 ];
 
+type ScreenStyles = ReturnType<typeof createStyles>;
+
+interface TimelineRowProps {
+  transfer: TransferRecord;
+  isFirst: boolean;
+  onCancel: (id: string) => void;
+  onRetry: (id: string) => void;
+  onInstall: (params: {
+    savedUri?: string;
+    savedPath?: string;
+    fileName: string;
+  }) => Promise<{ ok: boolean; message: string; permissionRequired?: boolean }>;
+  styles: ScreenStyles;
+}
+
+const TransferTimelineRow = React.memo(function TransferTimelineRow({
+  transfer,
+  isFirst,
+  onCancel,
+  onRetry,
+  onInstall,
+  styles,
+}: TimelineRowProps) {
+  const isLatest =
+    isFirst ||
+    transfer.status === 'sending' ||
+    transfer.status === 'receiving' ||
+    transfer.status === 'queued';
+
+  return (
+    <View style={styles.timelineRow}>
+      <View style={styles.spineCol}>
+        <View style={[styles.node, isLatest ? styles.nodeAccent : styles.nodeDefault]} />
+        <View style={styles.spineLine} />
+      </View>
+      <TransferCard
+        transfer={transfer}
+        onCancel={onCancel}
+        onRetry={onRetry}
+        onInstall={onInstall}
+      />
+    </View>
+  );
+});
+
 export default function TransfersHomeScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const {
-    localDeviceName,
-    localIp,
-    localPort,
-    serverRunning,
-    peers,
-    transfers,
-    filter,
-    setFilter,
-    cancelTransfer,
-    retryTransfer,
-    installReceivedFile,
-    clearCompleted,
-  } = useLocalDropStore();
+
+  const localDeviceName = useLocalDropStore((s) => s.localDeviceName);
+  const localIp = useLocalDropStore((s) => s.localIp);
+  const localPort = useLocalDropStore((s) => s.localPort);
+  const serverRunning = useLocalDropStore((s) => s.serverRunning);
+  const peers = useLocalDropStore((s) => s.peers);
+  const transfers = useLocalDropStore((s) => s.transfers);
+  const filter = useLocalDropStore((s) => s.filter);
+  const setFilter = useLocalDropStore((s) => s.setFilter);
+  const cancelTransfer = useLocalDropStore((s) => s.cancelTransfer);
+  const retryTransfer = useLocalDropStore((s) => s.retryTransfer);
+  const installReceivedFile = useLocalDropStore((s) => s.installReceivedFile);
+  const clearCompleted = useLocalDropStore((s) => s.clearCompleted);
 
   const stats = useMemo(() => {
-    const activeSpeed = transfers.reduce(
-      (acc, t) =>
-        t.status === 'sending' || t.status === 'receiving' ? acc + t.speedBytesPerSec : acc,
-      0
-    );
+    const activeSpeed = transfers.reduce((acc, t) => {
+      if (t.status !== 'sending' && t.status !== 'receiving') return acc;
+      const val = Number.isFinite(t.speedBytesPerSec) && t.speedBytesPerSec > 0 ? t.speedBytesPerSec : 0;
+      return acc + val;
+    }, 0);
     return {
       speed: formatSpeed(activeSpeed),
       devices: peers.filter((p) => p.online).length,
@@ -64,15 +108,54 @@ export default function TransfersHomeScreen() {
       if (filter === 'received') {
         return t.status === 'receiving' || t.direction === 'received';
       }
-      return t.files.some((f) => f.category === filter);
+      const files = Array.isArray(t.files) ? t.files : [];
+      return files.some((f) => f?.category === filter);
     });
   }, [transfers, filter]);
 
-  return (
-    <View style={styles.root}>
-      <TopSCurveHeader title="LocalDrop" />
+  const handleCancel = useCallback(
+    (id: string) => {
+      void cancelTransfer(id);
+    },
+    [cancelTransfer]
+  );
 
-      <ScrollView contentContainerStyle={styles.scroll}>
+  const handleRetry = useCallback(
+    (id: string) => {
+      void retryTransfer(id);
+    },
+    [retryTransfer]
+  );
+
+  const handleInstall = useCallback(
+    (params: { savedUri?: string; savedPath?: string; fileName: string }) =>
+      installReceivedFile(params),
+    [installReceivedFile]
+  );
+
+  const keyExtractor = useCallback(
+    (item: TransferRecord, index: number) =>
+      typeof item?.id === 'string' && item.id.length > 0 ? item.id : `transfer-row-${index}`,
+    []
+  );
+
+  const renderItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<TransferRecord>) => (
+      <TransferTimelineRow
+        transfer={item}
+        isFirst={index === 0}
+        onCancel={handleCancel}
+        onRetry={handleRetry}
+        onInstall={handleInstall}
+        styles={styles}
+      />
+    ),
+    [handleCancel, handleInstall, handleRetry, styles]
+  );
+
+  const headerElement = useMemo(
+    () => (
+      <View style={styles.headerBlock}>
         {/* Device card */}
         <View style={styles.deviceCard}>
           <View style={styles.avatar}>
@@ -144,55 +227,64 @@ export default function TransfersHomeScreen() {
             </Pressable>
           )}
         </View>
+      </View>
+    ),
+    [
+      clearCompleted,
+      colors.chipGrey,
+      colors.ink,
+      filter,
+      hasCompleted,
+      localDeviceName,
+      localIp,
+      localPort,
+      router,
+      serverRunning,
+      setFilter,
+      stats.devices,
+      stats.speed.unit,
+      stats.speed.value,
+      styles,
+    ]
+  );
 
-        {/* Single-column timeline */}
-        {filtered.length === 0 ? (
-          <View style={styles.emptyCard}>
-            <View style={styles.emptyIcon}>
-              <FolderOpen size={22} color={colors.muted} strokeWidth={1.5} />
-            </View>
-            <Text style={styles.emptyTitle}>No transfers in this session</Text>
-            <Text style={styles.emptyBody}>
-              This list clears when you close the app. Send a file or folder to get started.
-            </Text>
-            <Pressable
-              onPress={() => router.push('/(tabs)/devices')}
-              style={styles.emptyCta}
-            >
-              <Text style={styles.emptyCtaText}>View devices</Text>
-            </Pressable>
-          </View>
-        ) : (
-          <View style={styles.timeline}>
-            {filtered.map((transfer, idx) => {
-              const isLatest =
-                idx === 0 ||
-                transfer.status === 'sending' ||
-                transfer.status === 'receiving' ||
-                transfer.status === 'queued';
-              return (
-                <View key={transfer.id} style={styles.timelineRow}>
-                  <View style={styles.spineCol}>
-                    <View
-                      style={[
-                        styles.node,
-                        isLatest ? styles.nodeAccent : styles.nodeDefault,
-                      ]}
-                    />
-                    <View style={styles.spineLine} />
-                  </View>
-                  <TransferCard
-                    transfer={transfer}
-                    onCancel={(id) => void cancelTransfer(id)}
-                    onRetry={(id) => void retryTransfer(id)}
-                    onInstall={(params) => installReceivedFile(params)}
-                  />
-                </View>
-              );
-            })}
-          </View>
-        )}
-      </ScrollView>
+  const emptyElement = useMemo(
+    () => (
+      <View style={styles.emptyCard}>
+        <View style={styles.emptyIcon}>
+          <FolderOpen size={22} color={colors.muted} strokeWidth={1.5} />
+        </View>
+        <Text style={styles.emptyTitle}>No transfers in this session</Text>
+        <Text style={styles.emptyBody}>
+          This list clears when you close the app. Send a file or folder to get started.
+        </Text>
+        <Pressable
+          onPress={() => router.push('/(tabs)/devices')}
+          style={styles.emptyCta}
+        >
+          <Text style={styles.emptyCtaText}>View devices</Text>
+        </Pressable>
+      </View>
+    ),
+    [colors.muted, router, styles]
+  );
+
+  return (
+    <View style={styles.root}>
+      <TopSCurveHeader title="LocalDrop" />
+
+      <FlatList
+        data={filtered}
+        keyExtractor={keyExtractor}
+        renderItem={renderItem}
+        ListHeaderComponent={headerElement}
+        ListEmptyComponent={emptyElement}
+        contentContainerStyle={styles.scroll}
+        initialNumToRender={10}
+        maxToRenderPerBatch={8}
+        windowSize={5}
+        updateCellsBatchingPeriod={50}
+      />
     </View>
   );
 }
@@ -200,7 +292,8 @@ export default function TransfersHomeScreen() {
 const createStyles = (colors: ThemeColors) =>
   StyleSheet.create({
     root: { flex: 1, backgroundColor: colors.bg },
-    scroll: { padding: 16, gap: 14, paddingBottom: 28 },
+    scroll: { padding: 16, paddingBottom: 28 },
+    headerBlock: { gap: 14, marginBottom: 14 },
     deviceCard: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -276,8 +369,7 @@ const createStyles = (colors: ThemeColors) =>
     emptyBody: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, textAlign: 'center', marginTop: 6, lineHeight: 20 },
     emptyCta: { marginTop: 18, minHeight: TOUCH_TARGET_MIN, paddingHorizontal: 20, borderRadius: radius.pill, backgroundColor: colors.ink, justifyContent: 'center' },
     emptyCtaText: { fontFamily: fonts.medium, fontSize: 14, color: colors.onInk },
-    timeline: { gap: 12 },
-    timelineRow: { flexDirection: 'row', gap: 10 },
+    timelineRow: { flexDirection: 'row', gap: 10, marginBottom: 12 },
     spineCol: { width: 20, alignItems: 'center', paddingTop: 20 },
     node: { width: 10, height: 10, borderRadius: radius.pill, zIndex: 2 },
     nodeAccent: { width: 14, height: 14, backgroundColor: colors.accent, borderWidth: 1, borderColor: colors.line },

@@ -23,6 +23,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * HTTP client implementing exact localdrop v1 transfer & QR fallback endpoints:
@@ -43,6 +44,7 @@ class LocalDropHttpClient(
     private val cancelledSessions = ConcurrentHashMap<String, AtomicBoolean>()
     private val cancelledFiles = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeUploadCount = AtomicInteger(0)
+    private val lastGlobalProgressEmitNanos = AtomicLong(0L)
 
     private fun fileCancelKey(scopeId: String, fileId: String): String = "$scopeId::$fileId"
 
@@ -262,7 +264,10 @@ class LocalDropHttpClient(
         port: Int,
         sender: Map<String, Any?>,
         files: List<Map<String, Any?>>,
-        targetPeerId: String = ""
+        targetPeerId: String = "",
+        targetPeerName: String = "",
+        targetPeerType: String = "phone",
+        folders: List<Map<String, Any?>> = emptyList()
     ): Map<String, Any?> {
         require(LocalDropSecurity.isValidLanIpv4(ip)) { "Enter a valid local IPv4 address" }
         val safePort = port.coerceIn(1024, 65535)
@@ -337,6 +342,45 @@ class LocalDropHttpClient(
             val sessionId = json.optString("sessionId", "").ifEmpty { token.take(24) }
             cancelledSessions[sessionId] = AtomicBoolean(false)
             cancelledSessions[token] = AtomicBoolean(false)
+
+            val nativeFiles = files.mapNotNull { f ->
+                val fid = (f["fileId"] as? String) ?: (f["id"] as? String) ?: return@mapNotNull null
+                val fname = (f["name"] as? String) ?: return@mapNotNull null
+                NativeFileSnapshot(
+                    id = fid,
+                    name = fname,
+                    size = maxOf(0L, (f["size"] as? Number)?.toLong() ?: 0L),
+                    mimeType = (f["mimeType"] as? String) ?: "application/octet-stream",
+                    category = (f["category"] as? String) ?: "other",
+                    kind = f["kind"] as? String,
+                    folderId = f["folderId"] as? String,
+                    relativePath = f["relativePath"] as? String
+                )
+            }
+            val nativeFolders = folders.mapNotNull { fld ->
+                val fid = (fld["id"] as? String) ?: return@mapNotNull null
+                val fname = (fld["name"] as? String) ?: return@mapNotNull null
+                NativeFolderSnapshot(
+                    id = fid,
+                    name = fname,
+                    fileCount = (fld["fileCount"] as? Number)?.toInt() ?: 0,
+                    totalSize = maxOf(0L, (fld["totalSize"] as? Number)?.toLong() ?: 0L)
+                )
+            }
+            LocalDropTransferRegistry.registerSession(
+                sessionId = sessionId,
+                token = token,
+                direction = "sent",
+                peerId = targetPeerId.ifEmpty { "peer-$ip" },
+                peerName = targetPeerName.ifEmpty { "Device ${ip.substringAfterLast('.')}" },
+                peerType = targetPeerType.ifEmpty { "phone" },
+                peerIp = ip,
+                peerPort = safePort,
+                files = nativeFiles,
+                folders = nativeFolders,
+                initialStatus = "sending"
+            )
+
             mapOf(
                 "accepted" to true,
                 "sessionId" to sessionId,
@@ -538,11 +582,16 @@ class LocalDropHttpClient(
 
                         val nowNanos = System.nanoTime()
                         if (nowNanos - lastEmitNanos >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS) {
-                            lastEmitNanos = nowNanos
-                            val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
-                            val speed = (sentBytes - safeOffset) / elapsedSec
-                            val eta = if (speed > 0 && resolvedTotalBytes > sentBytes) (resolvedTotalBytes - sentBytes) / speed else null
-                            emitProgress(sessionId, fileId, fileName, "sending", sentBytes, resolvedTotalBytes, speed, eta, null, null)
+                            val prevGlobal = lastGlobalProgressEmitNanos.get()
+                            if (nowNanos - prevGlobal >= LocalDropSecurity.PROGRESS_INTERVAL_NANOS &&
+                                lastGlobalProgressEmitNanos.compareAndSet(prevGlobal, nowNanos)
+                            ) {
+                                lastEmitNanos = nowNanos
+                                val elapsedSec = maxOf(0.05, (nowNanos - startedAtNanos) / 1_000_000_000.0)
+                                val speed = (sentBytes - safeOffset) / elapsedSec
+                                val eta = if (speed > 0 && resolvedTotalBytes > sentBytes) (resolvedTotalBytes - sentBytes) / speed else null
+                                emitProgress(sessionId, fileId, fileName, "sending", sentBytes, resolvedTotalBytes, speed, eta, null, null)
+                            }
                         }
                     }
                     out.flush()
@@ -700,11 +749,13 @@ class LocalDropHttpClient(
             if (token.isNotEmpty()) {
                 cancelledFiles.getOrPut(fileCancelKey(token, cleanFileId)) { AtomicBoolean(false) }.set(true)
             }
+            LocalDropTransferRegistry.markFileCancelled(sessionId, cleanFileId)
         } else {
             cancelledSessions.getOrPut(sessionId) { AtomicBoolean(false) }.set(true)
             if (token.isNotEmpty()) {
                 cancelledSessions.getOrPut(token) { AtomicBoolean(false) }.set(true)
             }
+            LocalDropTransferRegistry.markSessionCancelled(sessionId)
         }
 
         if (!LocalDropSecurity.isValidLanIpv4(ip) || token.isEmpty()) {
@@ -864,6 +915,19 @@ class LocalDropHttpClient(
         errorMessage: String?,
         sha256: String?
     ) {
+        LocalDropTransferRegistry.updateFileProgress(
+            sessionId = sessionId,
+            fileId = fileId,
+            fileName = fileName,
+            totalBytes = total,
+            direction = "sent",
+            status = status,
+            transferredBytes = transferred,
+            speedBytesPerSec = speedBps,
+            etaSeconds = etaSeconds,
+            errorMessage = errorMessage,
+            sha256 = sha256
+        )
         onProgress(
             mapOf(
                 "sessionId" to sessionId,

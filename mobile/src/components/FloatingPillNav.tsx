@@ -11,14 +11,10 @@ export function FloatingPillNav({ state, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
-  const transfers = useLocalDropStore((s) => s.transfers);
-
-  const hasActiveTransfer = useMemo(
-    () =>
-      transfers.some(
-        (t) => t.status === 'sending' || t.status === 'receiving' || t.status === 'queued'
-      ),
-    [transfers]
+  const hasActiveTransfer = useLocalDropStore((s) =>
+    s.transfers.some(
+      (t) => t.status === 'sending' || t.status === 'receiving' || t.status === 'queued'
+    )
   );
 
   const items = [

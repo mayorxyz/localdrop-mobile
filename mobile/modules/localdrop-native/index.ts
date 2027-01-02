@@ -248,6 +248,49 @@ export interface NativeFolderSelection {
   files: NativeFolderFileItem[];
 }
 
+export interface NativeActiveTransferSnapshot {
+  sessionId: string;
+  token?: string | null;
+  direction: 'sent' | 'received';
+  peer: {
+    id: string;
+    name: string;
+    type: 'phone' | 'tablet' | 'desktop' | 'laptop';
+    ip: string;
+    port: number;
+  };
+  files: Array<{
+    id: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    category: 'video' | 'images' | 'documents' | 'other';
+    kind?: 'file' | 'text' | null;
+    folderId?: string | null;
+    relativePath?: string | null;
+  }>;
+  folders?: Array<{
+    id: string;
+    name: string;
+    fileCount: number;
+    totalSize: number;
+  }>;
+  fileStates: Record<
+    string,
+    {
+      status: 'queued' | 'sending' | 'receiving' | 'paused' | 'failed' | 'completed' | 'cancelled';
+      transferredBytes: number;
+      speedBytesPerSec: number;
+      etaSeconds: number | null;
+      savedPath?: string | null;
+      savedUri?: string | null;
+      sha256?: string | null;
+      errorMessage?: string | null;
+    }
+  >;
+  startedAtMs: number;
+}
+
 type LocalDropEvents = {
   onIncomingRequest: (event: NativeTransferRequestPayload) => void;
   onTransferProgress: (event: NativeTransferProgressPayload) => void;
@@ -297,8 +340,13 @@ declare class LocalDropNativeModule extends NativeModule<LocalDropEvents> {
     port: number,
     sender: Record<string, unknown>,
     files: Array<Record<string, unknown>>,
-    targetPeerId: string | null
+    targetPeerId: string | null,
+    targetPeerName: string | null,
+    targetPeerType: string | null,
+    folders: Array<Record<string, unknown>> | null
   ): Promise<NativeAcceptResponse>;
+  getActiveTransfers(): Promise<NativeActiveTransferSnapshot[]>;
+  recordUiError(source: string, message: string, stack: string | null): Promise<boolean>;
   getUploadStatus(
     ip: string,
     port: number,
@@ -398,9 +446,25 @@ export const LocalDropNativeBridge = {
     port: number,
     sender: Record<string, unknown>,
     files: Array<Record<string, unknown>>,
-    targetPeerId?: string | null
+    targetPeerId?: string | null,
+    targetPeerName?: string | null,
+    targetPeerType?: string | null,
+    folders?: Array<Record<string, unknown>> | null
   ): Promise<NativeAcceptResponse> =>
-    LocalDropNative.requestTransfer(ip, port, sender, files, targetPeerId ?? null),
+    LocalDropNative.requestTransfer(
+      ip,
+      port,
+      sender,
+      files,
+      targetPeerId ?? null,
+      targetPeerName ?? null,
+      targetPeerType ?? null,
+      folders ?? null
+    ),
+  getActiveTransfers: (): Promise<NativeActiveTransferSnapshot[]> =>
+    LocalDropNative.getActiveTransfers(),
+  recordUiError: (source: string, message: string, stack?: string | null): Promise<boolean> =>
+    LocalDropNative.recordUiError(source, message, stack ?? null),
   getUploadStatus: (
     ip: string,
     port: number,

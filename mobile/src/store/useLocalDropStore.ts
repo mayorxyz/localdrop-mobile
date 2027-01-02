@@ -25,7 +25,9 @@ import {
   inferMediaMimeType,
   isTextTransferFile,
   ManualIpInputSchema,
+  MAX_FILES_PER_REQUEST,
   MAX_TEXT_MESSAGE_BYTES,
+  PROGRESS_MIN_INTERVAL_MS,
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
   sanitizeFileName,
@@ -38,9 +40,18 @@ import {
   utf8ByteLength,
 } from '../shared/protocol';
 import {
+  applyProgressBatchToTransfers,
+  buildChunkedSendPlan,
+  createBatchedProgressController,
+  mergeNativeTransfersSnapshot,
+  nextUniqueId,
+  sanitizeTransferRecord,
+} from '../utils/transferOptimization';
+import {
   announcePeerNow,
   cancelNativeSession,
   fetchPeerInfoByIp,
+  getActiveNativeTransfers,
   getNativeAutoReceiveMode,
   getNativeIdentityAndStorage,
   getNativeDiscoveryStatus,
@@ -52,6 +63,7 @@ import {
   installNativePackage,
   openStreamInExternalPlayer,
   prepareAppArchive,
+  recordNativeUiError,
   removeNativeTrustedDevice,
   requestTransferToPeer,
   resetNativeSaveFolder,
@@ -413,7 +425,31 @@ async function writeSavedDarkMode(darkMode: boolean): Promise<void> {
 const TEXT_HISTORY_FILE = FileSystem.documentDirectory
   ? `${FileSystem.documentDirectory}localdrop-text-history.json`
   : null;
+const LAST_UI_ERROR_FILE = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}localdrop-last-ui-error.json`
+  : null;
 const MAX_TEXT_HISTORY_ITEMS = 200;
+
+export interface CapturedUiError {
+  source: string;
+  message: string;
+  stack: string;
+  componentStack?: string;
+  timestampMs: number;
+}
+
+async function persistLastUiError(err: CapturedUiError | null): Promise<void> {
+  if (!LAST_UI_ERROR_FILE) return;
+  try {
+    if (!err) {
+      await FileSystem.deleteAsync(LAST_UI_ERROR_FILE, { idempotent: true });
+      return;
+    }
+    await FileSystem.writeAsStringAsync(LAST_UI_ERROR_FILE, JSON.stringify(err));
+  } catch {
+    // Ignore storage error during emergency error capture.
+  }
+}
 
 const pendingIncomingTextBySession = new Map<
   string,
@@ -445,7 +481,8 @@ function buildIncomingTransferState(
     lastSeenMs: Date.now(),
     platform: 'Sender',
   };
-  const cleanedIncomingFiles: FileDescriptor[] = payload.files.map((f) => ({
+  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+  const cleanedIncomingFiles: FileDescriptor[] = rawFiles.map((f) => ({
     ...f,
     kind: f.kind ?? undefined,
     folderId: f.folderId ?? undefined,
@@ -467,26 +504,28 @@ function buildIncomingTransferState(
   }
 
   const rowGroups = groupTransferFilesIntoRows(fileItems, payload.folders);
-  const records: TransferRecord[] = rowGroups.map((group, idx) => ({
-    id: `in-${sessionId}-${idx}`,
-    sessionId,
-    fileId: group.kind === 'file' ? group.files[0].id : undefined,
-    direction: 'received',
-    status: 'receiving',
-    peer,
-    files: group.files,
-    folder: group.folder,
-    completedFileCount: 0,
-    totalBytes: group.totalBytes,
-    transferredBytes: 0,
-    speedBytesPerSec: 0,
-    etaSeconds: null,
-    dateGroup: 'Session',
-    timestampLabel: nowTimeLabel(),
-    speedHistory: [{ label: '0s', mbps: 0 }],
-    resumable: true,
-    verifiedSha256: false,
-  }));
+  const records: TransferRecord[] = rowGroups.map((group, idx) =>
+    sanitizeTransferRecord({
+      id: nextUniqueId(`in-${sessionId}-${idx}`),
+      sessionId,
+      fileId: group.kind === 'file' ? group.files[0]?.id : undefined,
+      direction: 'received',
+      status: 'receiving',
+      peer,
+      files: group.files,
+      folder: group.folder,
+      completedFileCount: 0,
+      totalBytes: group.totalBytes,
+      transferredBytes: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      dateGroup: 'Session',
+      timestampLabel: nowTimeLabel(),
+      speedHistory: [{ label: '0s', mbps: 0 }],
+      resumable: true,
+      verifiedSha256: false,
+    })
+  );
 
   return {
     sessionId,
@@ -594,11 +633,15 @@ interface LocalDropStore {
   statusBannerTone: 'info' | 'warning';
   sharedIntentSeq: number;
   sharedIntentPickerPending: boolean;
+  lastUiError: CapturedUiError | null;
   fileProgressBySession: Record<string, Record<string, number>>;
   fileStatusBySession: Record<string, Record<string, NativeTransferProgressPayload['status']>>;
 
   initNative: () => Promise<() => void>;
   shutdownNative: () => Promise<void>;
+  restoreActiveTransfers: () => Promise<number>;
+  captureUiError: (details: CapturedUiError) => void;
+  clearCapturedUiError: () => void;
   refreshDiscovery: () => Promise<void>;
   restartDiscoveryOnResume: () => Promise<void>;
   refreshLocalIps: () => Promise<string[]>;
@@ -698,6 +741,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
   statusBannerTone: 'info',
   sharedIntentSeq: 0,
   sharedIntentPickerPending: false,
+  lastUiError: null,
   fileProgressBySession: {},
   fileStatusBySession: {},
 
@@ -713,12 +757,12 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
 
     const applySharedItems = (items: NativeSharedFileItem[]) => {
       if (!items || items.length === 0) return;
-      const now = Date.now();
       const files: FileDescriptor[] = items.map((item, i) => {
-        const name = sanitizeFileName(item.fileName || `shared_${now}_${i}`);
+        const id = nextUniqueId('shared');
+        const name = sanitizeFileName(item.fileName || `shared_${i}`);
         const mimeType = item.mimeType || 'application/octet-stream';
         return {
-          id: `shared_${now}_${i}`,
+          id,
           name,
           size: Math.max(0, Math.round(item.size)),
           mimeType,
@@ -734,6 +778,36 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     };
     const unsubscribeShared = subscribeToSharedIntents(applySharedItems);
     void getPendingSharedIntent().then(applySharedItems).catch(() => undefined);
+
+    const progressController = createBatchedProgressController({
+      minIntervalMs: PROGRESS_MIN_INTERVAL_MS,
+      onFlush: (batch) => {
+        set((state) => {
+          const result = applyProgressBatchToTransfers(state, batch, nowTimeLabel());
+          for (const [sessId, metaEntries] of result.earlyMetaBySession.entries()) {
+            const existingMap = completedFileMetaBySession.get(sessId) ?? new Map();
+            for (const [fId, meta] of metaEntries.entries()) {
+              const prevMeta = existingMap.get(fId);
+              existingMap.set(fId, {
+                savedPath: meta.savedPath ?? prevMeta?.savedPath,
+                savedUri: meta.savedUri ?? prevMeta?.savedUri,
+                sha256: meta.sha256 ? true : prevMeta?.sha256,
+                errorMessage: meta.errorMessage ?? prevMeta?.errorMessage,
+              });
+            }
+            completedFileMetaBySession.set(sessId, existingMap);
+          }
+          if (result.statusChanged) {
+            syncForegroundTransferNotice(result.nextTransfers);
+          }
+          return {
+            ...(result.transfersChanged ? { transfers: result.nextTransfers } : {}),
+            fileProgressBySession: result.nextFileProgressBySession,
+            fileStatusBySession: result.nextFileStatusBySession,
+          };
+        });
+      },
+    });
 
     const unsubscribe = subscribeToNativeEvents({
       onServerState: (running, localIp, localIps, port) => {
@@ -949,140 +1023,23 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           }
           return;
         }
-        set((state) => {
-          const prevSessionFiles = state.fileProgressBySession[event.sessionId] ?? {};
-          const nextSessionFiles = {
-            ...prevSessionFiles,
-            [event.fileId]: event.transferredBytes,
-          };
-          const prevStatuses = state.fileStatusBySession[event.sessionId] ?? {};
-          const nextStatuses = {
-            ...prevStatuses,
-            [event.fileId]: event.status,
-          };
-          const mbps = Number((event.speedBytesPerSec / (1024 * 1024)).toFixed(1));
-
-          const hasMatch = state.transfers.some((t) => t.sessionId === event.sessionId);
-          if (!hasMatch) {
-            if (event.savedPath || event.savedUri || event.sha256 || event.errorMessage) {
-              const metaMap = completedFileMetaBySession.get(event.sessionId) ?? new Map();
-              const prevMeta = metaMap.get(event.fileId);
-              metaMap.set(event.fileId, {
-                savedPath: event.savedPath ?? prevMeta?.savedPath,
-                savedUri: event.savedUri ?? prevMeta?.savedUri,
-                sha256: event.sha256 ? true : prevMeta?.sha256,
-                errorMessage: event.errorMessage ?? prevMeta?.errorMessage,
-              });
-              completedFileMetaBySession.set(event.sessionId, metaMap);
-            }
-            return {
-              fileProgressBySession: {
-                ...state.fileProgressBySession,
-                [event.sessionId]: nextSessionFiles,
-              },
-              fileStatusBySession: {
-                ...state.fileStatusBySession,
-                [event.sessionId]: nextStatuses,
-              },
-            };
-          }
-
-          let statusChanged = false;
-          const updated = state.transfers.map((current) => {
-            if (current.sessionId !== event.sessionId) return current;
-            const belongsToRow = current.files.some((f) => f.id === event.fileId);
-            if (!belongsToRow) return current;
-
-            // Preserve terminal cancelled/failed states if user cancelled or session expired.
-            if (current.status === 'cancelled' && event.status !== 'completed') {
-              return current;
-            }
-
-            const rowStatuses = current.files
-              .map((f) => nextStatuses[f.id])
-              .filter((s): s is NativeTransferProgressPayload['status'] => Boolean(s));
-            const rowTransferred = current.files.reduce(
-              (sum, f) => sum + (nextSessionFiles[f.id] ?? 0),
-              0
-            );
-            const expectedFiles = Math.max(1, current.files.length);
-            const completedCount = rowStatuses.filter((s) => s === 'completed').length;
-            const anyFailed = rowStatuses.includes('failed');
-            const anyCancelled = rowStatuses.includes('cancelled');
-            const anyPaused = rowStatuses.includes('paused');
-            const anyActive = rowStatuses.some(
-              (s) => s === 'sending' || s === 'receiving' || s === 'queued'
-            );
-            const allCompleted = completedCount >= expectedFiles;
-            const overallStatus: NativeTransferProgressPayload['status'] = allCompleted
-              ? 'completed'
-              : anyFailed
-              ? 'failed'
-              : anyCancelled && !anyActive
-              ? 'cancelled'
-              : anyPaused
-              ? 'paused'
-              : event.status === 'completed' || event.status === 'paused'
-              ? current.status === 'queued'
-                ? current.direction === 'sent'
-                  ? 'sending'
-                  : 'receiving'
-                : current.status
-              : event.status;
-
-            if (overallStatus !== current.status) {
-              statusChanged = true;
-            }
-
-            const isNowPaused = overallStatus === 'paused';
-            const isNowActive = overallStatus === 'sending' || overallStatus === 'receiving';
-            return {
-              ...current,
-              status: overallStatus,
-              completedFileCount: completedCount,
-              transferredBytes: Math.min(current.totalBytes, rowTransferred),
-              speedBytesPerSec:
-                overallStatus === 'completed' || isNowPaused ? 0 : event.speedBytesPerSec,
-              etaSeconds:
-                overallStatus === 'completed' ? 0 : isNowPaused ? null : event.etaSeconds,
-              disconnectedAtMs: isNowPaused
-                ? current.disconnectedAtMs ?? Date.now()
-                : isNowActive || overallStatus === 'completed'
-                ? undefined
-                : current.disconnectedAtMs,
-              errorMessage: isNowPaused
-                ? event.errorMessage ?? 'Waiting for connection'
-                : isNowActive || overallStatus === 'completed'
-                ? undefined
-                : event.errorMessage ?? current.errorMessage,
-              savedPath: event.savedPath ?? current.savedPath,
-              savedUri: event.savedUri ?? current.savedUri,
-              verifiedSha256: event.sha256 ? true : current.verifiedSha256,
-              speedHistory: [
-                ...current.speedHistory.slice(-11),
-                { label: nowTimeLabel(), mbps },
-              ],
-            };
-          });
-
-          if (statusChanged) {
-            syncForegroundTransferNotice(updated);
-          }
-
-          return {
-            transfers: updated,
-            fileProgressBySession: {
-              ...state.fileProgressBySession,
-              [event.sessionId]: nextSessionFiles,
-            },
-            fileStatusBySession: {
-              ...state.fileStatusBySession,
-              [event.sessionId]: nextStatuses,
-            },
-          };
+        progressController.push({
+          sessionId: event.sessionId,
+          fileId: event.fileId,
+          status: event.status,
+          transferredBytes: event.transferredBytes,
+          speedBytesPerSec: event.speedBytesPerSec,
+          etaSeconds: event.etaSeconds,
+          errorMessage: event.errorMessage ?? undefined,
+          savedPath: event.savedPath ?? undefined,
+          savedUri: event.savedUri ?? undefined,
+          sha256: event.sha256 ?? undefined,
         });
       },
     });
+
+    // Hydrate any native transfers already in flight (e.g. after Activity/UI recreation).
+    void get().restoreActiveTransfers();
 
     const expiryTimer = setInterval(() => {
       const now = Date.now();
@@ -1178,6 +1135,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       const wasBackground = lastAppState === 'background' || lastAppState === 'inactive';
       lastAppState = nextState;
       if (nextState === 'active' && wasBackground) {
+        void get().restoreActiveTransfers();
         void get().restartDiscoveryOnResume();
         void get().refreshPermissions(false);
       }
@@ -1186,15 +1144,50 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
     return () => {
       clearInterval(expiryTimer);
       appStateSub.remove();
+      progressController.dispose();
       unsubscribe();
       unsubscribeShared();
     };
   },
 
   shutdownNative: async () => {
-    await stopPeerDiscovery();
-    await stopLocalServer();
+    await stopPeerDiscovery().catch(() => undefined);
+    await stopLocalServer().catch(() => undefined);
     set({ serverRunning: false, discovering: false, multicastLockHeld: false });
+  },
+
+  restoreActiveTransfers: async () => {
+    try {
+      const snapshots = await getActiveNativeTransfers();
+      if (!snapshots || snapshots.length === 0) return 0;
+      let restoredCount = 0;
+      set((state) => {
+        const merged = mergeNativeTransfersSnapshot(state, snapshots, nowTimeLabel());
+        if (!merged.changed) return state;
+        restoredCount = merged.nextTransfers.length;
+        syncForegroundTransferNotice(merged.nextTransfers);
+        return {
+          transfers: merged.nextTransfers,
+          fileProgressBySession: merged.nextFileProgressBySession,
+          fileStatusBySession: merged.nextFileStatusBySession,
+        };
+      });
+      return restoredCount;
+    } catch {
+      return 0;
+    }
+  },
+
+  captureUiError: (details) => {
+    set({ lastUiError: details });
+    void persistLastUiError(details);
+    const fullStack = [details.stack, details.componentStack].filter(Boolean).join('\n');
+    void recordNativeUiError(details.source, details.message, fullStack || null);
+  },
+
+  clearCapturedUiError: () => {
+    set({ lastUiError: null });
+    void persistLastUiError(null);
   },
 
   refreshDiscovery: async () => {
@@ -1731,7 +1724,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           const archive = await prepareAppArchive(app.packageName);
           const safeName = sanitizeFileName(archive.fileName);
           preparedAppFiles.push({
-            id: `app_${Date.now()}_${i}`,
+            id: nextUniqueId('app'),
             name: safeName,
             size: Math.max(0, Math.round(archive.size)),
             mimeType: archive.mimeType || 'application/octet-stream',
@@ -1751,32 +1744,43 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       return { ok: false, error: 'No files ready to send.' };
     }
 
-    const rowGroups = groupTransferFilesIntoRows(allFiles, selectedFolders);
-    const placeholderSession = `pending-${Date.now()}`;
-    const newRecords: TransferRecord[] = rowGroups.map((group, idx) => ({
-      id: `${placeholderSession}-${idx}`,
-      sessionId: placeholderSession,
-      fileId: group.kind === 'file' ? group.files[0].id : undefined,
-      direction: 'sent',
-      status: 'queued',
-      peer,
-      files: group.files,
-      folder: group.folder,
-      completedFileCount: 0,
-      totalBytes: group.totalBytes,
-      transferredBytes: 0,
-      speedBytesPerSec: 0,
-      etaSeconds: null,
-      dateGroup: 'Session',
-      timestampLabel: nowTimeLabel(),
-      speedHistory: [{ label: '0s', mbps: 0 }],
-      resumable: true,
-      verifiedSha256: false,
-    }));
-    const placeholderIds = new Set(newRecords.map((r) => r.id));
+    const chunkPlan = buildChunkedSendPlan(allFiles, selectedFolders, MAX_FILES_PER_REQUEST);
+    const preparedBatches = chunkPlan.map((chunk) => {
+      const placeholderSession = nextUniqueId('pending');
+      const records: TransferRecord[] = chunk.rows.map((group) =>
+        sanitizeTransferRecord({
+          id: nextUniqueId('out'),
+          sessionId: placeholderSession,
+          fileId: group.kind === 'file' ? group.files[0]?.id : undefined,
+          direction: 'sent',
+          status: 'queued',
+          peer,
+          files: group.files,
+          folder: group.folder,
+          completedFileCount: 0,
+          totalBytes: group.totalBytes,
+          transferredBytes: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          dateGroup: 'Session',
+          timestampLabel: nowTimeLabel(),
+          speedHistory: [{ label: '0s', mbps: 0 }],
+          resumable: true,
+          verifiedSha256: false,
+        })
+      );
+      return {
+        files: chunk.files,
+        records,
+        placeholderIds: new Set(records.map((r) => r.id)),
+      };
+    });
+
+    const allNewRecords = preparedBatches.flatMap((b) => b.records);
+    const allPlaceholderIds = new Set(allNewRecords.map((r) => r.id));
 
     set((state) => ({
-      transfers: [...newRecords, ...state.transfers],
+      transfers: [...allNewRecords, ...state.transfers],
       selectedFiles: [],
       selectedFolders: [],
       selectedApps: [],
@@ -1784,7 +1788,9 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       statusBannerTone: 'info',
     }));
 
-    try {
+    const requestAndActivateBatch = async (
+      batch: (typeof preparedBatches)[number]
+    ): Promise<{ accepted: boolean; sessionId?: string; token?: string; error?: string }> => {
       const response = await requestTransferToPeer({
         peer,
         sender: {
@@ -1794,36 +1800,34 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
           port: localPort,
           version: PROTOCOL_VERSION,
         },
-        files: allFiles,
+        files: batch.files,
+        folders: selectedFolders,
       });
 
       if (!response.accepted) {
+        const reason = response.reason ?? 'Transfer declined';
         set((state) => ({
           transfers: state.transfers.map((t) =>
-            placeholderIds.has(t.id)
-              ? {
-                  ...t,
-                  status: 'failed',
-                  errorMessage: response.reason ?? 'Transfer declined',
-                }
+            batch.placeholderIds.has(t.id) && t.status !== 'cancelled'
+              ? { ...t, status: 'failed', errorMessage: reason }
               : t
           ),
         }));
-        return { ok: false, error: response.reason ?? 'Transfer declined' };
+        return { accepted: false, error: reason };
       }
 
       const resolvedSessionId = response.sessionId || response.token.slice(0, 24);
       const activeRows = get().transfers.filter(
-        (t) => placeholderIds.has(t.id) && t.status !== 'cancelled'
+        (t) => batch.placeholderIds.has(t.id) && t.status !== 'cancelled'
       );
       if (activeRows.length === 0) {
         await cancelNativeSession(peer, resolvedSessionId, response.token).catch(() => undefined);
-        return { ok: false, error: 'Transfer cancelled' };
+        return { accepted: false, error: 'Transfer cancelled' };
       }
 
       set((state) => ({
         transfers: state.transfers.map((t) =>
-          placeholderIds.has(t.id)
+          batch.placeholderIds.has(t.id)
             ? {
                 ...t,
                 sessionId: resolvedSessionId,
@@ -1835,20 +1839,78 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       }));
 
       syncForegroundTransferNotice(get().transfers);
-      void runUploadBatch(
-        newRecords[0].id,
-        peer,
-        resolvedSessionId,
-        response.token,
-        undefined,
-        allFiles
-      );
+      return { accepted: true, sessionId: resolvedSessionId, token: response.token };
+    };
+
+    try {
+      const firstBatch = preparedBatches[0];
+      const firstOutcome = await requestAndActivateBatch(firstBatch);
+      if (!firstOutcome.accepted || !firstOutcome.sessionId || !firstOutcome.token) {
+        // Mark any remaining queued chunks as failed if the initial batch failed/declined.
+        if (preparedBatches.length > 1) {
+          set((state) => ({
+            transfers: state.transfers.map((t) =>
+              allPlaceholderIds.has(t.id) && t.status === 'queued'
+                ? { ...t, status: 'failed', errorMessage: firstOutcome.error ?? 'Transfer declined' }
+                : t
+            ),
+          }));
+        }
+        syncForegroundTransferNotice(get().transfers);
+        return { ok: false, error: firstOutcome.error ?? 'Transfer declined' };
+      }
+
+      void (async () => {
+        await runUploadBatch(
+          firstBatch.records[0].id,
+          peer,
+          firstOutcome.sessionId!,
+          firstOutcome.token!,
+          undefined,
+          firstBatch.files
+        );
+
+        for (let b = 1; b < preparedBatches.length; b++) {
+          const nextBatch = preparedBatches[b];
+          const remainingActive = get().transfers.some(
+            (t) => nextBatch.placeholderIds.has(t.id) && t.status !== 'cancelled'
+          );
+          if (!remainingActive) continue;
+
+          try {
+            const nextOutcome = await requestAndActivateBatch(nextBatch);
+            if (!nextOutcome.accepted || !nextOutcome.sessionId || !nextOutcome.token) {
+              continue;
+            }
+            await runUploadBatch(
+              nextBatch.records[0].id,
+              peer,
+              nextOutcome.sessionId,
+              nextOutcome.token,
+              undefined,
+              nextBatch.files
+            );
+          } catch (batchErr) {
+            const batchMsg = batchErr instanceof Error ? batchErr.message : 'Transfer failed';
+            set((state) => ({
+              transfers: state.transfers.map((t) =>
+                nextBatch.placeholderIds.has(t.id) && t.status !== 'cancelled'
+                  ? { ...t, status: 'failed', errorMessage: batchMsg }
+                  : t
+              ),
+            }));
+            syncForegroundTransferNotice(get().transfers);
+          }
+        }
+      })();
       return { ok: true };
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Transfer failed';
       set((state) => ({
         transfers: state.transfers.map((t) =>
-          placeholderIds.has(t.id) ? { ...t, status: 'failed', errorMessage: msg } : t
+          allPlaceholderIds.has(t.id) && t.status !== 'cancelled'
+            ? { ...t, status: 'failed', errorMessage: msg }
+            : t
         ),
       }));
       syncForegroundTransferNotice(get().transfers);
@@ -1898,7 +1960,7 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       return { ok: false, error: 'Choose or connect to a nearby device first.' };
     }
 
-    const fileId = `txt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const fileId = nextUniqueId('txt');
     const msgId = `out-txt-${fileId}`;
     const now = Date.now();
     const optimistic: TextMessageItem = {
@@ -2086,6 +2148,9 @@ export const useLocalDropStore = create<LocalDropStore>((set, get) => ({
       ),
     }));
     syncForegroundTransferNotice(get().transfers);
+    if (!target.token && target.sessionId.startsWith('pending')) {
+      return;
+    }
     if (!siblingActive) {
       await cancelNativeSession(target.peer, target.sessionId, target.token).catch(() => undefined);
       return;

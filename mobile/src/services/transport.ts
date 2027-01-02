@@ -1,5 +1,6 @@
 import {
   LocalDropNativeBridge,
+  NativeActiveTransferSnapshot,
   NativeAutoReceiveMode,
   NativeDiscoveryStatus,
   NativeFolderSelection,
@@ -28,6 +29,7 @@ import {
   DeviceInfo,
   DeviceInfoSchema,
   FileDescriptor,
+  FolderDescriptor,
   PeerAnnouncement,
   PROTOCOL_PORT,
   PROTOCOL_VERSION,
@@ -284,6 +286,7 @@ export async function requestTransferToPeer(params: {
   peer: DeviceInfo;
   sender: PeerAnnouncement;
   files: FileDescriptor[];
+  folders?: FolderDescriptor[];
 }): Promise<TransferAcceptResponse> {
   const rawAccept = await LocalDropNativeBridge.requestTransfer(
     params.peer.ip,
@@ -300,9 +303,29 @@ export async function requestTransferToPeer(params: {
       folderId: f.folderId,
       relativePath: f.relativePath,
     })),
-    params.peer.id
+    params.peer.id,
+    params.peer.name,
+    params.peer.type,
+    (params.folders ?? []).map((fld) => ({
+      id: fld.id,
+      name: fld.name,
+      fileCount: fld.fileCount,
+      totalSize: fld.totalSize,
+    }))
   );
   return TransferAcceptResponseSchema.parse(rawAccept);
+}
+
+export async function getActiveNativeTransfers(): Promise<NativeActiveTransferSnapshot[]> {
+  return LocalDropNativeBridge.getActiveTransfers().catch(() => []);
+}
+
+export async function recordNativeUiError(
+  source: string,
+  message: string,
+  stack?: string | null
+): Promise<boolean> {
+  return LocalDropNativeBridge.recordUiError(source, message, stack ?? null).catch(() => false);
 }
 
 export async function getRemoteUploadStatus(

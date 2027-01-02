@@ -25,6 +25,18 @@ export const STREAM_REQUEST_TIMEOUT_MS = 30_000;
 export const TRANSFER_TOKEN_EXPIRY_MS = 10 * 60 * 1000;
 export const MAX_TEXT_MESSAGE_BYTES = 64 * 1024;
 export const TEXT_MESSAGE_FILE_NAME = 'message.txt' as const;
+export const MAX_FILES_PER_REQUEST = 500;
+
+export function chunkArray<T>(items: readonly T[], chunkSize = MAX_FILES_PER_REQUEST): T[][] {
+  const safeSize = Number.isFinite(chunkSize) && chunkSize >= 1 ? Math.floor(chunkSize) : MAX_FILES_PER_REQUEST;
+  if (items.length === 0) return [];
+  if (items.length <= safeSize) return [[...items]];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
 
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -448,10 +460,10 @@ export function classifyFileCategory(name: string, mimeType = ''): FileCategory 
 }
 
 export function formatBytes(bytes: number): { value: string; unit: string; full: string } {
-  if (bytes <= 0) return { value: '0', unit: 'MB', full: '0 MB' };
+  if (!Number.isFinite(bytes) || bytes <= 0) return { value: '0', unit: 'MB', full: '0 MB' };
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const k = 1024;
-  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+  const i = Math.max(0, Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k))));
   const raw = bytes / Math.pow(k, i);
   const formatted = raw >= 100 ? raw.toFixed(0) : raw >= 10 ? raw.toFixed(1) : raw.toFixed(2);
   const clean = formatted.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
@@ -459,7 +471,7 @@ export function formatBytes(bytes: number): { value: string; unit: string; full:
 }
 
 export function formatSpeed(bytesPerSec: number): { value: string; unit: string; full: string } {
-  if (bytesPerSec <= 0) return { value: '0', unit: 'MB/s', full: '0 MB/s' };
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return { value: '0', unit: 'MB/s', full: '0 MB/s' };
   const mb = bytesPerSec / (1024 * 1024);
   if (mb >= 1) {
     const val = mb.toFixed(1).replace(/\.0$/, '');

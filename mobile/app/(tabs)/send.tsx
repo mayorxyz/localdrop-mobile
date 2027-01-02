@@ -13,7 +13,7 @@ import {
   View,
   ViewToken,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { usePathname, useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 import {
@@ -65,6 +65,7 @@ import {
   utf8ByteLength,
 } from '../../src/shared/protocol';
 import { useLocalDropStore } from '../../src/store/useLocalDropStore';
+import { nextUniqueId } from '../../src/utils/transferOptimization';
 import { fonts, radius, ThemeColors, TOUCH_TARGET_MIN } from '../../src/theme/tokens';
 import { useTheme } from '../../src/theme/useTheme';
 
@@ -281,6 +282,7 @@ const MediaListItem = React.memo(function MediaListItem({
 
 export default function SendScreen() {
   const router = useRouter();
+  const pathname = usePathname();
   const { width: windowWidth } = useWindowDimensions();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -453,6 +455,13 @@ export default function SendScreen() {
     }
     thumbInFlightRef.current.clear();
   }, []);
+
+  const releasePickerThumbnails = useCallback(() => {
+    cancelAllThumbnailLoads();
+    thumbMapRef.current = {};
+    failedThumbsRef.current.clear();
+    setThumbMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [cancelAllThumbnailLoads]);
 
   const scheduleVisibleThumbnails = useCallback((kind: 'images' | 'videos') => {
     if (activeTabRef.current !== kind) return;
@@ -710,14 +719,16 @@ export default function SendScreen() {
     }
   }, [activeTab, appsLoaded, loadApps, loadMedia, mediaLoaded, mediaPerm]);
 
-  // Schedule near-screen cached thumbnails and cancel off-screen loads on tab/sort/view changes.
+  // Schedule near-screen cached thumbnails and cancel off-screen loads on tab/sort/view/route changes.
   useEffect(() => {
-    if (activeTab !== 'images' && activeTab !== 'videos') {
+    const isSendRoute = pathname === '/send' || pathname === '/(tabs)/send';
+    if (!isSendRoute || (activeTab !== 'images' && activeTab !== 'videos')) {
       cancelAllThumbnailLoads();
       return;
     }
     scheduleVisibleThumbnails(activeTab);
   }, [
+    pathname,
     activeTab,
     mediaViewMode,
     mediaSortMode,
@@ -817,7 +828,7 @@ export default function SendScreen() {
         const name = sanitizeFileName(asset.name || `file_${i}`);
         const mimeType = asset.mimeType || 'application/octet-stream';
         return {
-          id: `file_${Date.now()}_${i}`,
+          id: nextUniqueId('file'),
           name,
           size: Math.max(0, Math.round(asset.size ?? 0)),
           mimeType,
@@ -883,13 +894,14 @@ export default function SendScreen() {
     setPickerModalOpen(false);
     setSending(true);
     setError(null);
+    releasePickerThumbnails();
     try {
       const result = await sendSelectedFiles();
       if (!result.ok) {
         setError(result.error || 'Could not start transfer.');
         return;
       }
-      router.push('/(tabs)');
+      router.navigate('/(tabs)');
     } finally {
       setSending(false);
     }
@@ -1245,7 +1257,6 @@ export default function SendScreen() {
             initialNumToRender={18}
             maxToRenderPerBatch={12}
             windowSize={5}
-            removeClippedSubviews
             viewabilityConfig={mediaViewabilityConfigRef.current}
             onViewableItemsChanged={viewableHandler}
             onEndReached={() => void loadMoreMedia(kind)}
@@ -1274,7 +1285,6 @@ export default function SendScreen() {
             initialNumToRender={16}
             maxToRenderPerBatch={12}
             windowSize={5}
-            removeClippedSubviews
             viewabilityConfig={mediaViewabilityConfigRef.current}
             onViewableItemsChanged={viewableHandler}
             onEndReached={() => void loadMoreMedia(kind)}
@@ -1765,7 +1775,7 @@ export default function SendScreen() {
       <Modal
         visible={pickerModalOpen}
         transparent
-        animationType="fade"
+        animationType="none"
         onRequestClose={() => setPickerModalOpen(false)}
       >
         <View style={styles.modalBackdrop}>
@@ -1829,7 +1839,7 @@ export default function SendScreen() {
       <Modal
         visible={sortModalKind !== null}
         transparent
-        animationType="fade"
+        animationType="none"
         onRequestClose={() => setSortModalKind(null)}
       >
         <View style={styles.modalBackdrop}>

@@ -61,6 +61,21 @@ import {
   TransferStatusSchema,
   UploadStatusResponseSchema,
 } from '../src/shared/protocol';
+import {
+  chunkArray as mobileChunkArray,
+  formatBytes as mobileFormatBytes,
+  formatSpeed as mobileFormatSpeed,
+  MAX_FILES_PER_REQUEST,
+} from '../mobile/src/shared/protocol';
+import {
+  applyProgressBatchToTransfers,
+  buildChunkedSendPlan,
+  createBatchedProgressController,
+  mergeNativeTransfersSnapshot,
+  NativeTransferSnapshotInput,
+  nextUniqueId,
+  sanitizeTransferRecord,
+} from '../mobile/src/utils/transferOptimization';
 import { DiscoveryRegistry } from '../src/services/discoveryRegistry';
 
 function resolveUniqueSync(dir: string, rawName: string): string {
@@ -1380,5 +1395,378 @@ describe('Mobile-to-mobile and hotspot discovery + transfer protocol', () => {
   });
 });
 
+describe('Large batch transfer scaling, 4Hz progress throttling, and crash hardening', () => {
+  it('plans 1, 50, 500, and 500+1 large video transfers within v1 500-file /request limits with unique keys', () => {
+    const mkFile = (idx: number, size = 4096) => ({
+      id: nextUniqueId('f'),
+      name: `file_${idx}.bin`,
+      size,
+      mimeType: 'application/octet-stream',
+      category: 'other' as const,
+      uri: `content://media/external/file/${idx}`,
+    });
 
+    const ids501 = Array.from({ length: 501 }, (_, i) =>
+      i === 500 ? mkFile(i, 650 * 1024 * 1024) : mkFile(i, 8192)
+    );
+    assert.equal(new Set(ids501.map((f) => f.id)).size, 501);
 
+    // 1, 50, 500 files fit in 1 protocol /request chunk
+    assert.equal(buildChunkedSendPlan(ids501.slice(0, 1), [], MAX_FILES_PER_REQUEST).length, 1);
+    assert.equal(buildChunkedSendPlan(ids501.slice(0, 50), [], MAX_FILES_PER_REQUEST).length, 1);
+    const plan500 = buildChunkedSendPlan(ids501.slice(0, 500), [], MAX_FILES_PER_REQUEST);
+    assert.equal(plan500.length, 1);
+    assert.equal(plan500[0].files.length, 500);
+    assert.equal(plan500[0].rows.length, 500);
+
+    // 500 files + 1 large video splits cleanly into [500, 1] without losing the 501st large video
+    assert.equal(mobileChunkArray(ids501).length, 2);
+    const plan501 = buildChunkedSendPlan(ids501, [], MAX_FILES_PER_REQUEST);
+    assert.equal(plan501.length, 2);
+    assert.equal(plan501[0].files.length, 500);
+    assert.equal(plan501[1].files.length, 1);
+    assert.equal(plan501[1].files[0].size, 650 * 1024 * 1024);
+  });
+
+  it('throttles progress flushes to ~4 Hz and re-references ONLY changed transfer rows', () => {
+    let clockMs = 1000;
+    const timers: Array<{ fn: () => void; at: number }> = [];
+    const flushedBatches: number[] = [];
+
+    const controller = createBatchedProgressController({
+      minIntervalMs: 250,
+      now: () => clockMs,
+      setTimer: (fn, ms) => {
+        const handle = { fn, at: clockMs + ms } as unknown as ReturnType<typeof setTimeout>;
+        timers.push({ fn, at: clockMs + ms });
+        return handle;
+      },
+      clearTimer: () => {
+        timers.length = 0;
+      },
+      onFlush: (batch) => {
+        flushedBatches.push(batch.length);
+      },
+    });
+
+    // First push flushes immediately; rapid subsequent pushes within 250ms coalesce by (sessionId, fileId)
+    controller.push({
+      sessionId: 'sess-1',
+      fileId: 'f0',
+      status: 'sending',
+      transferredBytes: 100,
+      speedBytesPerSec: 1024,
+      etaSeconds: 5,
+    });
+    assert.deepEqual(flushedBatches, [1]);
+
+    clockMs += 20;
+    controller.push({
+      sessionId: 'sess-1',
+      fileId: 'f1',
+      status: 'sending',
+      transferredBytes: 200,
+      speedBytesPerSec: 2048,
+      etaSeconds: 4,
+    });
+    clockMs += 20;
+    controller.push({
+      sessionId: 'sess-1',
+      fileId: 'f1',
+      status: 'completed',
+      transferredBytes: 1000,
+      speedBytesPerSec: 4096,
+      etaSeconds: 0,
+    });
+    assert.equal(flushedBatches.length, 1);
+    assert.equal(controller.pendingCount(), 1);
+
+    // Fire trailing timer at 250ms -> emits latest coalesced event
+    clockMs += 230;
+    assert.equal(timers.length, 1);
+    timers.shift()!.fn();
+    assert.deepEqual(flushedBatches, [1, 1]);
+    controller.dispose();
+
+    // Verify applyProgressBatchToTransfers preserves === identity on untouched rows
+    const peer = {
+      id: 'peer-1',
+      name: 'Pixel',
+      type: 'phone' as const,
+      port: 45455,
+      version: 1,
+      ip: '192.168.1.50',
+      online: true,
+      trusted: false,
+      lastSeenMs: 1000,
+    };
+    const rows = Array.from({ length: 500 }, (_, i) =>
+      sanitizeTransferRecord({
+        id: `row_${i}`,
+        sessionId: 'sess-1',
+        fileId: `f${i}`,
+        direction: 'sent',
+        status: 'sending',
+        peer,
+        files: [
+          {
+            id: `f${i}`,
+            name: `item_${i}.jpg`,
+            size: 1000,
+            mimeType: 'image/jpeg',
+            category: 'images',
+          },
+        ],
+        completedFileCount: 0,
+        totalBytes: 1000,
+        transferredBytes: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        dateGroup: 'Session',
+        timestampLabel: '12:00',
+        speedHistory: [{ label: '0s', mbps: 0 }],
+        resumable: true,
+        verifiedSha256: false,
+      })
+    );
+
+    const next = applyProgressBatchToTransfers(
+      { transfers: rows, fileProgressBySession: {}, fileStatusBySession: {} },
+      [
+        {
+          sessionId: 'sess-1',
+          fileId: 'f42',
+          status: 'completed',
+          transferredBytes: 1000,
+          speedBytesPerSec: 1024 * 1024,
+          etaSeconds: 0,
+        },
+      ],
+      '12:01'
+    );
+
+    assert.equal(next.transfersChanged, true);
+    assert.equal(next.nextTransfers[42]?.status, 'completed');
+    assert.equal(next.nextTransfers[42]?.transferredBytes, 1000);
+    assert.notStrictEqual(next.nextTransfers[42], rows[42]);
+    // Every other row MUST keep exact object identity for React.memo
+    assert.strictEqual(next.nextTransfers[0], rows[0]);
+    assert.strictEqual(next.nextTransfers[41], rows[41]);
+    assert.strictEqual(next.nextTransfers[43], rows[43]);
+    assert.strictEqual(next.nextTransfers[499], rows[499]);
+  });
+
+  it('guards formatters and records against missing files, NaN, and Infinity', () => {
+    assert.equal(mobileFormatBytes(Number.NaN).full, '0 MB');
+    assert.equal(mobileFormatBytes(Number.POSITIVE_INFINITY).full, '0 MB');
+    assert.equal(mobileFormatSpeed(Number.NaN).full, '0 MB/s');
+    assert.equal(mobileFormatSpeed(-5).full, '0 MB/s');
+
+    const malformed = sanitizeTransferRecord({
+      id: '',
+      sessionId: '',
+      direction: 'sent',
+      status: 'sending',
+      peer: {
+        id: '',
+        name: '   ',
+        type: 'phone',
+        port: Number.NaN,
+        version: 1,
+        ip: '',
+        online: true,
+        trusted: false,
+        lastSeenMs: Number.NaN,
+      },
+      files: undefined as unknown as never[],
+      totalBytes: Number.NaN,
+      transferredBytes: Number.POSITIVE_INFINITY,
+      speedBytesPerSec: Number.NaN,
+      etaSeconds: Number.NaN,
+      dateGroup: 'Session',
+      timestampLabel: '12:00',
+      speedHistory: [{ label: '', mbps: Number.NaN }],
+      resumable: true,
+      verifiedSha256: false,
+    });
+
+    assert.ok(malformed.id.length > 0);
+    assert.ok(malformed.sessionId.length > 0);
+    assert.equal(malformed.peer.name, 'Unknown device');
+    assert.deepEqual(malformed.files, []);
+    assert.equal(malformed.totalBytes, 0);
+    assert.equal(malformed.transferredBytes, 0);
+    assert.equal(malformed.speedBytesPerSec, 0);
+    assert.equal(malformed.etaSeconds, null);
+    assert.equal(malformed.speedHistory[0].mbps, 0);
+  });
+
+  it('restores active/grouped native transfers without restarting or duplicating and preserves === identity', () => {
+    const peerPhone = {
+      id: 'peer-phone',
+      name: 'Pixel 9 Pro',
+      type: 'phone' as const,
+      ip: '192.168.1.44',
+      port: 45455,
+    };
+
+    const files500 = Array.from({ length: 500 }, (_, i) => ({
+      id: `nf_${i}`,
+      name: `photo_${i}.jpg`,
+      size: 2048,
+      mimeType: 'image/jpeg',
+      category: 'images' as const,
+      folderId: i < 3 ? 'fld_trip' : undefined,
+      relativePath: i < 3 ? `Trip/photo_${i}.jpg` : undefined,
+    }));
+
+    const fileStates500: Record<string, {
+      status: 'completed' | 'sending';
+      transferredBytes: number;
+      speedBytesPerSec: number;
+      etaSeconds: number | null;
+    }> = {};
+    for (let i = 0; i < 500; i++) {
+      fileStates500[`nf_${i}`] =
+        i === 0
+          ? { status: 'completed', transferredBytes: 2048, speedBytesPerSec: 0, etaSeconds: 0 }
+          : { status: 'sending', transferredBytes: 512, speedBytesPerSec: 4 * 1024 * 1024, etaSeconds: 8 };
+    }
+
+    const snapshots: NativeTransferSnapshotInput[] = [
+      {
+        sessionId: 'sess-out-500',
+        token: 'tok-out-500',
+        direction: 'sent' as const,
+        peer: peerPhone,
+        files: files500,
+        folders: [{ id: 'fld_trip', name: 'Trip', fileCount: 3, totalSize: 6144 }],
+        fileStates: fileStates500,
+        startedAtMs: 1700000000000,
+      },
+      {
+        sessionId: 'sess-in-video',
+        token: 'tok-in-video',
+        direction: 'received' as const,
+        peer: { ...peerPhone, id: 'peer-mac', name: 'MacBook', type: 'laptop' as const },
+        files: [
+          {
+            id: 'nv_0',
+            name: 'movie.mp4',
+            size: 100_000_000,
+            mimeType: 'video/mp4',
+            category: 'video' as const,
+          },
+        ],
+        fileStates: {
+          nv_0: {
+            status: 'receiving' as const,
+            transferredBytes: 25_000_000,
+            speedBytesPerSec: 12 * 1024 * 1024,
+            etaSeconds: 6,
+          },
+        },
+        startedAtMs: 1700000005000,
+      },
+      {
+        // Text-only sessions must be ignored by the Transfers timeline
+        sessionId: 'sess-text-only',
+        token: 'tok-text',
+        direction: 'received' as const,
+        peer: peerPhone,
+        files: [
+          {
+            id: 'txt_0',
+            name: TEXT_MESSAGE_FILE_NAME,
+            size: 128,
+            mimeType: 'text/plain',
+            category: 'documents' as const,
+            kind: 'text' as const,
+          },
+        ],
+        fileStates: {
+          txt_0: {
+            status: 'completed' as const,
+            transferredBytes: 128,
+            speedBytesPerSec: 0,
+            etaSeconds: 0,
+          },
+        },
+        startedAtMs: 1700000006000,
+      },
+    ];
+
+    // 1. Cold/auto-reload hydration into empty store
+    const first = mergeNativeTransfersSnapshot(
+      { transfers: [], fileProgressBySession: {}, fileStatusBySession: {} },
+      snapshots,
+      '14:00'
+    );
+    assert.equal(first.changed, true);
+    // 1 folder group (3 files) + 497 loose files + 1 incoming video = 499 rows, 0 text rows
+    assert.equal(first.nextTransfers.length, 499);
+    assert.equal(new Set(first.nextTransfers.map((r) => r.id)).size, 499);
+    assert.equal(
+      first.nextTransfers.some((r) => r.sessionId === 'sess-text-only'),
+      false
+    );
+    const folderRow = first.nextTransfers.find(
+      (r) => r.sessionId === 'sess-out-500' && r.folder?.id === 'fld_trip'
+    );
+    assert.ok(folderRow);
+    assert.equal(folderRow.files.length, 3);
+    assert.equal(folderRow.completedFileCount, 1);
+
+    // 2. Identical snapshot re-run must be a complete no-op with zero duplicates
+    const second = mergeNativeTransfersSnapshot(
+      {
+        transfers: first.nextTransfers,
+        fileProgressBySession: first.nextFileProgressBySession,
+        fileStatusBySession: first.nextFileStatusBySession,
+      },
+      snapshots,
+      '14:01'
+    );
+    assert.equal(second.changed, false);
+    assert.strictEqual(second.nextTransfers, first.nextTransfers);
+    assert.equal(second.nextTransfers.length, 499);
+
+    // 3. Advancing only video progress updates only the video row and keeps === on all 498 outgoing rows
+    const updatedSnapshots: NativeTransferSnapshotInput[] = [
+      snapshots[0],
+      {
+        ...snapshots[1],
+        fileStates: {
+          nv_0: {
+            status: 'receiving' as const,
+            transferredBytes: 60_000_000,
+            speedBytesPerSec: 15 * 1024 * 1024,
+            etaSeconds: 3,
+          },
+        },
+      },
+    ];
+    const third = mergeNativeTransfersSnapshot(
+      {
+        transfers: first.nextTransfers,
+        fileProgressBySession: first.nextFileProgressBySession,
+        fileStatusBySession: first.nextFileStatusBySession,
+      },
+      updatedSnapshots,
+      '14:02'
+    );
+    assert.equal(third.changed, true);
+    assert.equal(third.nextTransfers.length, 499);
+    assert.equal(new Set(third.nextTransfers.map((r) => r.id)).size, 499);
+
+    const videoIdx = third.nextTransfers.findIndex((r) => r.sessionId === 'sess-in-video');
+    assert.ok(videoIdx >= 0);
+    assert.equal(third.nextTransfers[videoIdx].transferredBytes, 60_000_000);
+    assert.notStrictEqual(third.nextTransfers[videoIdx], first.nextTransfers[videoIdx]);
+
+    for (let i = 0; i < third.nextTransfers.length; i++) {
+      if (i === videoIdx) continue;
+      assert.strictEqual(third.nextTransfers[i], first.nextTransfers[i]);
+    }
+  });
+});

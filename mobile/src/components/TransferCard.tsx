@@ -23,65 +23,100 @@ interface Props {
   }) => Promise<{ ok: boolean; message: string; permissionRequired?: boolean }>;
 }
 
-export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) {
+export const TransferCard = React.memo(function TransferCard({
+  transfer,
+  onCancel,
+  onRetry,
+  onInstall,
+}: Props) {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [installNotice, setInstallNotice] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
-  const isQueued = transfer.status === 'queued';
-  const isPaused = transfer.status === 'paused';
-  const isActive = transfer.status === 'sending' || transfer.status === 'receiving';
-  const isFailed = transfer.status === 'failed';
-  const isCompleted = transfer.status === 'completed';
-  const isCancelled = transfer.status === 'cancelled';
 
-  const pct =
-    transfer.totalBytes > 0
-      ? Math.min(100, Math.round((transfer.transferredBytes / transfer.totalBytes) * 100))
-      : isCompleted
-      ? 100
+  const safeFiles = Array.isArray(transfer?.files)
+    ? transfer.files.filter((f): f is TransferRecord['files'][number] => Boolean(f))
+    : [];
+  const totalBytes =
+    typeof transfer?.totalBytes === 'number' && Number.isFinite(transfer.totalBytes) && transfer.totalBytes >= 0
+      ? transfer.totalBytes
       : 0;
+  const transferredBytes =
+    typeof transfer?.transferredBytes === 'number' &&
+    Number.isFinite(transfer.transferredBytes) &&
+    transfer.transferredBytes >= 0
+      ? transfer.transferredBytes
+      : 0;
+  const speedBytesPerSec =
+    typeof transfer?.speedBytesPerSec === 'number' &&
+    Number.isFinite(transfer.speedBytesPerSec) &&
+    transfer.speedBytesPerSec >= 0
+      ? transfer.speedBytesPerSec
+      : 0;
+  const etaSeconds =
+    transfer?.etaSeconds !== null &&
+    transfer?.etaSeconds !== undefined &&
+    Number.isFinite(transfer.etaSeconds)
+      ? transfer.etaSeconds
+      : null;
+  const peerName =
+    typeof transfer?.peer?.name === 'string' && transfer.peer.name.trim().length > 0
+      ? transfer.peer.name
+      : 'Unknown device';
+
+  const isQueued = transfer?.status === 'queued';
+  const isPaused = transfer?.status === 'paused';
+  const isActive = transfer?.status === 'sending' || transfer?.status === 'receiving';
+  const isFailed = transfer?.status === 'failed';
+  const isCompleted = transfer?.status === 'completed';
+  const isCancelled = transfer?.status === 'cancelled';
+
+  const rawPct = totalBytes > 0 ? Math.round((transferredBytes / totalBytes) * 100) : isCompleted ? 100 : 0;
+  const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
   const dirLabel =
     isActive || isQueued
-      ? transfer.direction === 'sent'
+      ? transfer?.direction === 'sent'
         ? 'Sending'
         : 'Receiving'
-      : transfer.direction === 'sent'
+      : transfer?.direction === 'sent'
       ? 'Sent'
       : 'Received';
   const stateLabel =
-    transfer.status === 'queued'
+    transfer?.status === 'queued'
       ? 'Queued'
-      : transfer.status === 'sending'
+      : transfer?.status === 'sending'
       ? 'Sending'
-      : transfer.status === 'receiving'
+      : transfer?.status === 'receiving'
       ? 'Receiving'
-      : transfer.status === 'paused'
+      : transfer?.status === 'paused'
       ? 'Waiting for connection'
-      : transfer.status === 'failed'
+      : transfer?.status === 'failed'
       ? 'Failed'
-      : transfer.status === 'cancelled'
+      : transfer?.status === 'cancelled'
       ? 'Cancelled'
       : 'Completed';
 
-  const folder = transfer.folder;
-  const rowTitle = folder
+  const folder = transfer?.folder;
+  const firstFile = safeFiles[0];
+  const rowTitle = folder?.name
     ? folder.name
-    : transfer.files.length === 1
-    ? transfer.files[0].name
-    : `${transfer.files.length} files`;
+    : safeFiles.length === 1
+    ? firstFile?.name || 'Unnamed file'
+    : safeFiles.length > 1
+    ? `${safeFiles.length} files`
+    : 'Transfer';
   const countText = folder
     ? `${folder.fileCount} ${folder.fileCount === 1 ? 'file' : 'files'}`
-    : transfer.files.length > 1
-    ? `${transfer.files.length} files`
+    : safeFiles.length > 1
+    ? `${safeFiles.length} files`
     : null;
-  const singleFile = !folder && transfer.files.length === 1 ? transfer.files[0] : null;
+  const singleFile = !folder && safeFiles.length === 1 && firstFile ? firstFile : null;
   const canInstall =
     Boolean(onInstall) &&
-    transfer.direction === 'received' &&
+    transfer?.direction === 'received' &&
     isCompleted &&
-    Boolean(singleFile && isInstallablePackageFileName(singleFile.name)) &&
-    Boolean(transfer.savedUri || transfer.savedPath);
+    Boolean(singleFile?.name && isInstallablePackageFileName(singleFile.name)) &&
+    Boolean(transfer?.savedUri || transfer?.savedPath);
 
   const handleInstallPress = async () => {
     if (!onInstall || !singleFile || installing) return;
@@ -91,7 +126,7 @@ export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) 
       const res = await onInstall({
         savedUri: transfer.savedUri,
         savedPath: transfer.savedPath,
-        fileName: singleFile.name,
+        fileName: singleFile.name || 'package.apk',
       });
       if (!res.ok || res.permissionRequired) {
         setInstallNotice(res.message);
@@ -116,12 +151,12 @@ export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) 
           <Text style={styles.meta} numberOfLines={1}>
             <Text style={styles.metaStrong}>{dirLabel}</Text>
             {' · '}
-            {transfer.peer.name}
+            {peerName}
             {' · '}
             <Text style={isFailed ? styles.metaError : undefined}>{stateLabel}</Text>
           </Text>
           <Text style={styles.metaSub}>
-            {formatBytes(transfer.totalBytes).full}
+            {formatBytes(totalBytes).full}
             {countText ? ` · ${countText}` : ''}
           </Text>
         </View>
@@ -164,11 +199,11 @@ export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) 
 
       <View style={styles.statsRow}>
         <Text style={styles.statsText}>
-          {formatBytes(transfer.transferredBytes).full} / {formatBytes(transfer.totalBytes).full}
+          {formatBytes(transferredBytes).full} / {formatBytes(totalBytes).full}
         </Text>
         <Text style={styles.statsText}>
           {isActive
-            ? `${formatSpeed(transfer.speedBytesPerSec).full} · ${formatEta(transfer.etaSeconds)}`
+            ? `${formatSpeed(speedBytesPerSec).full} · ${formatEta(etaSeconds)}`
             : isCompleted
             ? 'Done'
             : stateLabel}
@@ -238,7 +273,7 @@ export function TransferCard({ transfer, onCancel, onRetry, onInstall }: Props) 
       )}
     </View>
   );
-}
+});
 
 const createStyles = (colors: ThemeColors) =>
   StyleSheet.create({

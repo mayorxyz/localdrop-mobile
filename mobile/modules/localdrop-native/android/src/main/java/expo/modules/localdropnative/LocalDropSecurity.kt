@@ -15,6 +15,7 @@ object LocalDropSecurity {
 
     const val FREE_SPACE_BUFFER_BYTES: Long = 50L * 1024L * 1024L
     const val MAX_JSON_BODY_BYTES: Int = 64 * 1024
+    const val MAX_REQUEST_JSON_BODY_BYTES: Int = 512 * 1024
     const val MAX_HEADER_BYTES: Int = 16 * 1024
     const val MIN_STREAM_BUFFER_BYTES: Int = 256 * 1024
     const val STREAM_BUFFER_BYTES: Int = 1024 * 1024
